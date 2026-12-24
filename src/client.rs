@@ -1188,22 +1188,15 @@ impl ClobClient {
         )
     }
 
-    /// Post an order to the exchange
-    pub async fn post_order(
+    fn order_payload(
         &self,
         order: SignedOrderRequest,
-        options: Option<&PostOrderOptions>,
-    ) -> Result<PostOrderResponse> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
+        options: PostOrderOptions,
+    ) -> Result<PostOrder> {
         let api_creds = self
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-        let options = options.copied().unwrap_or_default();
-
         if options.post_only && matches!(options.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "post_only is not supported for FOK/FAK orders",
@@ -1221,33 +1214,53 @@ impl ClobClient {
             ));
         }
 
-        // Owner field must reference the credential principal identifier
-        // to maintain consistency with the authentication context layer
-        let body = PostOrder::new(order, api_creds.api_key.clone(), options);
-        let body_bytes = Self::serialize_json_body(&body)?;
+        Ok(PostOrder::new(order, api_creds.api_key.clone(), options))
+    }
 
-        let headers = create_l2_headers_with_body_bytes(
-            signer,
-            api_creds,
-            "POST",
-            "/order",
-            Some(&body_bytes),
-        )?;
-        let req = self.create_request_with_json_bytes(
-            Method::POST,
-            "/order",
-            headers.into_iter(),
-            body_bytes,
-        );
+    async fn submit_signed_orders<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T> {
+        let signer = self
+            .signer
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
+        let api_creds = self
+            .api_creds
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        let bytes = Self::serialize_json_body(body)?;
+        let headers =
+            create_l2_headers_with_body_bytes(signer, api_creds, "POST", path, Some(&bytes))?;
+        let response = self
+            .create_request_with_json_bytes(Method::POST, path, headers.into_iter(), bytes)
+            .send()
+            .await?;
+        Self::ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
+    }
 
-        let response = req.send().await?;
-        let result = match Self::ensure_success(response).await {
-            Ok(response) => response
-                .json::<PostOrderResponse>()
-                .await
-                .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None)),
-            Err(err) => Err(err),
-        };
+    fn order_rejected(&self, token_id: &str) {
+        self.invalidate_order_metadata(token_id);
+        if !self.fee_cache_ttl.is_zero() {
+            self.clear_fee_cache();
+        }
+    }
+
+    /// Post an order to the exchange
+    pub async fn post_order(
+        &self,
+        order: SignedOrderRequest,
+        options: Option<&PostOrderOptions>,
+    ) -> Result<PostOrderResponse> {
+        let body = self.order_payload(order, options.copied().unwrap_or_default())?;
+        let result = self
+            .submit_signed_orders::<PostOrderResponse>("/order", &body)
+            .await;
         // A rejection can mean the server's tick or fees changed. Never retry a POST.
         if matches!(
             &result,
@@ -1257,12 +1270,62 @@ impl ClobClient {
             })
         ) || result.as_ref().is_ok_and(|response| !response.success)
         {
-            self.invalidate_order_metadata(&body.order.token_id);
-            if !self.fee_cache_ttl.is_zero() {
-                self.clear_fee_cache();
-            }
+            self.order_rejected(&body.order.token_id);
         }
         result
+    }
+
+    /// Submit 1 to 15 signed orders in one authenticated request.
+    ///
+    /// Each pair carries its own time in force and execution flags. Results are
+    /// in input order. Inspect every `success` flag, as the exchange may accept
+    /// only part of a batch. On an ambiguous error reconcile before resubmitting.
+    pub async fn post_orders(
+        &self,
+        orders: Vec<(SignedOrderRequest, PostOrderOptions)>,
+    ) -> Result<Vec<PostOrderResponse>> {
+        if !(1..=15).contains(&orders.len()) {
+            return Err(PolyfillError::validation(
+                "A batch must contain 1 to 15 orders",
+            ));
+        }
+        let body = orders
+            .into_iter()
+            .map(|(order, options)| self.order_payload(order, options))
+            .collect::<Result<Vec<_>>>()?;
+        let responses = match self
+            .submit_signed_orders::<Vec<PostOrderResponse>>("/orders", &body)
+            .await
+        {
+            Ok(responses) => responses,
+            Err(
+                err @ PolyfillError::Api {
+                    status: 400..=499, ..
+                },
+            ) => {
+                for item in &body {
+                    self.order_rejected(&item.order.token_id);
+                }
+                return Err(err);
+            },
+            Err(err) => return Err(err),
+        };
+        if responses.len() != body.len() {
+            return Err(PolyfillError::parse(
+                format!(
+                    "Received {} results for {} orders. Reconcile before resubmitting",
+                    responses.len(),
+                    body.len()
+                ),
+                None,
+            ));
+        }
+        for (item, response) in body.iter().zip(&responses) {
+            if !response.success {
+                self.order_rejected(&item.order.token_id);
+            }
+        }
+        Ok(responses)
     }
 
     /// Sign a limit order locally and submit it with one POST.
@@ -2579,6 +2642,99 @@ mod tests {
             builder: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .to_string(),
             signature: "0xdeadbeef".to_string(),
+        }
+    }
+
+    fn batch_entry() -> (SignedOrderRequest, PostOrderOptions) {
+        (
+            sample_signed_order(),
+            PostOrderOptions {
+                order_type: OrderType::GTD,
+                post_only: true,
+                defer_exec: true,
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn batch_signs_the_exact_array_and_reports_partial_success() {
+        let mut server = Server::new_async().await;
+        let (first, options) = batch_entry();
+        let mut second = first.clone();
+        second.expiration = "0".into();
+        second.token_id = "456".into();
+        let expected = json!([
+            {"order":first, "owner":"test_key", "orderType":"GTD", "postOnly":true, "deferExec":true},
+            {"order":second, "owner":"test_key", "orderType":"GTC", "postOnly":false, "deferExec":false}
+        ]);
+        let mock = server.mock("POST", "/orders")
+            .match_body(Matcher::Json(expected))
+            .match_request(|req| {
+                let ts = req.header("poly_timestamp")[0].to_str().unwrap().parse().unwrap();
+                let signature = crate::auth::build_hmac_signature_bytes(b"test_secret_key_12345",
+                    ts, "POST", "/orders", Some(req.body().unwrap())).unwrap();
+                req.header("poly_signature")[0] == signature.as_str()
+            })
+            .with_body(json!([
+                {"success":true,"orderID":"a","status":"matched","makingAmount":"1","takingAmount":"2","tradeIDs":["t"],"transactionsHashes":null,"errorMsg":null},
+                {"success":false,"orderID":"","status":"","makingAmount":"","takingAmount":"","errorMsg":"invalid tick"}
+            ]).to_string()).expect(1).create_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let result = client
+            .post_orders(vec![
+                (first, options),
+                (second, PostOrderOptions::default()),
+            ])
+            .await
+            .unwrap();
+        assert!(result[0].success);
+        assert_eq!(result[0].trade_ids, ["t"]);
+        assert!(!result[1].success);
+        assert_eq!(result[1].error_msg, "invalid tick");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn batch_validates_all_entries_before_sending() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("POST", "/orders")
+            .expect(0)
+            .create_async()
+            .await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        for batch in [
+            vec![],
+            vec![batch_entry(); 16],
+            vec![
+                batch_entry(),
+                (sample_signed_order(), PostOrderOptions::default()),
+            ],
+        ] {
+            assert!(matches!(
+                client.post_orders(batch).await,
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn batch_checks_response_count_and_never_replays() {
+        for (count, results, status) in [(1, 1, 200), (15, 15, 200), (2, 1, 200), (1, 0, 400)] {
+            let mut server = Server::new_async().await;
+            let item = json!({"success":true,"orderID":"a","status":"live","makingAmount":"","takingAmount":""});
+            let mock = server
+                .mock("POST", "/orders")
+                .with_status(status)
+                .with_body(serde_json::to_string(&vec![item; results]).unwrap())
+                .expect(1)
+                .create_async()
+                .await;
+            let client = create_test_client_with_l2_auth(&server.url());
+            let response = client.post_orders(vec![batch_entry(); count]).await;
+            assert_eq!(response.is_ok(), count == results);
+            mock.assert_async().await;
         }
     }
 

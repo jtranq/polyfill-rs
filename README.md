@@ -79,6 +79,10 @@ Prepared paths keep their inputs beyond the one-second expiry. Calling `path.inv
 
 Market orders always fetch a fresh book. Balance-adjusted buys fetch fresh fee rates by default. To reuse market rates by condition and builder rates by code, set `client.with_fee_cache_ttl(duration)`. A fee increase within that interval can push the total above the intended budget. Call `client.clear_fee_cache()` to force a refresh.
 
+## Batch orders
+
+Call `client.post_orders(vec![(bid, bid_options), (ask, ask_options)]).await?` with up to 15 signed orders and their `PostOrderOptions`. This sends one `POST /orders`. The exchange can accept the bid and reject the ask. Inspect each result's `success` and `error_msg` in input order. If the response is lost or incomplete, check your open orders and fills before submitting again.
+
 ## Performance Comparison
 
 **Real-World API Performance (with network I/O)**
