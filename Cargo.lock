@@ -3276,6 +3276,7 @@ dependencies = [
  "futures",
  "futures-util",
  "hmac",
+ "lru",
  "mockito",
  "parking_lot",
  "polymarket_client_sdk_v2",

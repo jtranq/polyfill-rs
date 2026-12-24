@@ -3,6 +3,7 @@
 //! This module provides high-performance streaming capabilities for
 //! real-time market data and order updates.
 
+use crate::client::metadata::TokenCache;
 use crate::errors::{PolyfillError, Result};
 use crate::types::*;
 use crate::ws_hot_path::{WsBookApplyStats, WsBookUpdateProcessor};
@@ -52,6 +53,7 @@ pub struct WebSocketStream {
     auth: Option<WssAuth>,
     /// Assets whose books lose continuity if this connection ends.
     market_assets: HashSet<String>,
+    order_metadata: Option<std::sync::Arc<TokenCache>>,
     books_to_reset: HashSet<String>,
     state: ConnectionState,
     heartbeat: Option<Interval>,
@@ -109,6 +111,7 @@ impl WebSocketStream {
             url: url.to_string(),
             auth: None,
             market_assets: HashSet::new(),
+            order_metadata: None,
             books_to_reset: HashSet::new(),
             state: ConnectionState::Disconnected,
             heartbeat: None,
@@ -134,6 +137,24 @@ impl WebSocketStream {
             self.stats.dropped_messages += 1;
         }
         self.pending.push_back(message);
+    }
+
+    /// Invalidate the client's order metadata on market tick changes and
+    /// interruptions. Attach before subscribing and keep polling the stream.
+    /// This also works after conversion to a book applier.
+    pub fn with_order_metadata(mut self, client: &crate::ClobClient) -> Self {
+        self.invalidate_metadata();
+        self.order_metadata = Some(client.order_metadata.clone());
+        self.invalidate_metadata();
+        self
+    }
+
+    fn invalidate_metadata(&self) {
+        if let Some(cache) = &self.order_metadata {
+            for asset in &self.market_assets {
+                cache.invalidate(asset);
+            }
+        }
     }
 
     /// Set authentication credentials
@@ -212,6 +233,9 @@ impl WebSocketStream {
         self.send_message(message).await?;
         if subscription.channel_type == "market" {
             for asset in &subscription.asset_ids {
+                if let Some(cache) = &self.order_metadata {
+                    cache.invalidate(asset);
+                }
                 if subscription.operation.as_deref() == Some("unsubscribe") {
                     self.market_assets.remove(asset);
                     self.books_to_reset.remove(asset);
@@ -325,6 +349,8 @@ impl WebSocketStream {
     }
 
     fn terminate(&mut self) {
+        self.invalidate_metadata();
+        self.order_metadata = None;
         self.state = ConnectionState::Closed;
         self.connection = None;
         self.heartbeat = None;
@@ -387,6 +413,7 @@ impl WebSocketStream {
                     self.writes.flush = true;
                 },
                 Some(Ok(Message::Close(_))) => {
+                    self.invalidate_metadata();
                     self.state = ConnectionState::Closing;
                     self.heartbeat = None;
                     self.writes.queue.clear();
@@ -400,6 +427,12 @@ impl WebSocketStream {
                 },
             }
         }
+    }
+}
+
+impl Drop for WebSocketStream {
+    fn drop(&mut self) {
+        self.invalidate_metadata();
     }
 }
 
@@ -560,10 +593,16 @@ impl<'a> WebSocketBookApplier<'a> {
         self.reset_subscribed_books();
         let connected = self.stream.state == ConnectionState::Connected;
         let assets = connected.then_some(&self.stream.market_assets);
-        let stats = match self.processor.process_subscribed(bytes, self.books, assets) {
+        let stats = match self.processor.process_subscribed(
+            bytes,
+            self.books,
+            assets,
+            self.stream.order_metadata.as_deref(),
+        ) {
             Ok(stats) => stats,
             Err(error) => {
                 // A malformed frame may have omitted changes for any subscribed outcome.
+                self.stream.invalidate_metadata();
                 if connected && !self.stream.market_assets.is_empty() {
                     self.invalidate_books();
                     self.books_invalidated = false;
@@ -630,7 +669,15 @@ impl Stream for WebSocketStream {
             let Some(text) = ready!(self.poll_text(cx)) else {
                 return Poll::Ready(None);
             };
-            match crate::decode::parse_stream_messages(&text?) {
+            match crate::decode::parse_stream_with_ticks(text?.as_bytes(), |asset| {
+                if let Some(asset) = asset {
+                    if let Some(cache) = &self.order_metadata {
+                        cache.invalidate(asset);
+                    }
+                } else {
+                    self.invalidate_metadata();
+                }
+            }) {
                 Ok(messages) => {
                     let mut iter = messages.into_iter();
                     let Some(first) = iter.next() else {
@@ -644,6 +691,7 @@ impl Stream for WebSocketStream {
                     return Poll::Ready(Some(Ok(first)));
                 },
                 Err(error) => {
+                    self.invalidate_metadata();
                     self.stats.errors += 1;
                     return Poll::Ready(Some(Err(error)));
                 },
@@ -830,6 +878,85 @@ mod tests {
             Duration::from_secs(10),
         ));
         (stream, peer)
+    }
+
+    #[tokio::test]
+    async fn tick_changes_and_disconnects_invalidate_paths_in_both_stream_modes() {
+        use crate::{ClientConfig, ClobClient, Side};
+        use rust_decimal_macros::dec;
+
+        const CHANGE: &str = r#"{"event_type":"tick_size_change","asset_id":"12345","market":"test","timestamp":"2","old_tick_size":"0.01","new_tick_size":"0.001"}"#;
+        for managed in [false, true] {
+            let mut server = mockito::Server::new_async().await;
+            let client = ClobClient::from_config(ClientConfig {
+                base_url: server.url(),
+                chain: 137,
+                private_key: Some(format!("0x{}", "12".repeat(32))),
+                ..Default::default()
+            })
+            .unwrap();
+            let tick = server
+                .mock("GET", "/tick-size?token_id=12345")
+                .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+                .expect(2)
+                .create_async()
+                .await;
+            let risk = server
+                .mock("GET", "/neg-risk?token_id=12345")
+                .with_body(r#"{"neg_risk":false}"#)
+                .expect(2)
+                .create_async()
+                .await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("ws://{}", listener.local_addr().unwrap());
+            let peer = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+                socket.next().await.unwrap().unwrap();
+                socket
+                    .send(Message::Text(format!("[{BOOK},{CHANGE}]")))
+                    .await
+                    .unwrap();
+                socket.close(None).await.unwrap();
+                let _ = socket.next().await;
+            });
+            let mut stream = WebSocketStream::new(&url).with_order_metadata(&client);
+            stream
+                .subscribe_market_channel(vec!["12345".into()])
+                .await
+                .unwrap();
+            let books = crate::OrderBookManager::new(16);
+            books.get_or_create_book("12345").unwrap();
+            let mut feed: Pin<Box<dyn Stream<Item = Result<()>> + '_>> = if managed {
+                Box::pin(
+                    stream
+                        .into_book_applier(&books, WsBookUpdateProcessor::new(512))
+                        .map(|result| result.map(|_| ())),
+                )
+            } else {
+                Box::pin(stream.map(|result| result.map(|_| ())))
+            };
+            let prepare = || client.prepare_order_path("12345", None, None, None);
+            let path = prepare().await.unwrap();
+            feed.next().await.unwrap().unwrap();
+            // The tick change is second in the batch but must apply before yielding the book.
+            assert!(path
+                .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+                .is_err());
+            let fresh = prepare().await.unwrap();
+            fresh
+                .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+                .unwrap();
+            while let Some(event) = feed.next().await {
+                event.unwrap();
+            }
+            assert!(fresh
+                .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+                .is_err());
+            tick.assert_async().await;
+            risk.assert_async().await;
+            peer.await.unwrap();
+        }
     }
 
     #[tokio::test]
