@@ -419,6 +419,20 @@ impl OrderBook {
         math::mid_price_fast(best_bid_ticks, best_ask_ticks)
     }
 
+    /// Walk all retained levels best first, independent of the display depth.
+    pub(crate) fn market_levels(
+        &self,
+        side: Side,
+    ) -> impl Iterator<Item = (Decimal, Decimal)> + '_ {
+        let levels = match side {
+            Side::BUY => &self.asks,
+            Side::SELL => &self.bids,
+        };
+        levels
+            .iter_all()
+            .map(|(ticks, level)| (price_to_decimal(ticks), Decimal::new(level.qty, 6)))
+    }
+
     /// Get bids up to the requested depth, capped at `max_depth`.
     /// Returns them in descending price order (best bids first)
     ///
@@ -665,7 +679,7 @@ impl OrderBook {
             .filter(|h| !h.is_empty())
             .map(snapshot_hash_fingerprint);
         self.timestamp = chrono::DateTime::from_timestamp_millis(header.timestamp as i64)
-            .unwrap_or_else(Utc::now);
+            .unwrap_or(chrono::DateTime::UNIX_EPOCH);
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
         Ok(())
     }
@@ -705,7 +719,7 @@ impl OrderBook {
             ChangeAction::Apply => {
                 self.set_level(level.side, level.price_ticks, level.size_units);
                 self.timestamp = chrono::DateTime::from_timestamp_millis(timestamp as i64)
-                    .unwrap_or_else(Utc::now);
+                    .unwrap_or(chrono::DateTime::UNIX_EPOCH);
             },
             ChangeAction::Resubscribe => self.invalidate(),
             ChangeAction::Ignore => {},
@@ -988,6 +1002,21 @@ impl OrderBookManager {
             books.insert(token_id.to_string(), book.clone());
             Ok(book)
         }
+    }
+
+    pub(crate) fn with_book<R>(
+        &self,
+        token_id: &str,
+        f: impl FnOnce(&OrderBook) -> Result<R>,
+    ) -> Result<R> {
+        let books = self.shard_for(token_id).books.read();
+        let book = books.get(token_id).ok_or_else(|| {
+            PolyfillError::market_data(
+                format!("No book found for token: {token_id}"),
+                crate::errors::MarketDataErrorKind::TokenNotFound,
+            )
+        })?;
+        f(book)
     }
 
     /// Execute a closure with mutable access to a managed book.

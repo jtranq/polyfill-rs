@@ -3,6 +3,9 @@
 //! This module provides a production-ready client for interacting with
 //! Polymarket, optimized for high-frequency trading environments.
 
+mod local_book;
+use local_book::MarketInputs;
+pub use local_book::PreparedMarketOrderPath;
 pub(crate) mod metadata;
 
 use metadata::{Cache, Snapshot, TokenCache};
@@ -453,6 +456,16 @@ impl ClobClient {
 
     /// Get order book for a token
     pub async fn get_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
+        let book = self.fetch_order_book(token_id).await?;
+        if book.asset_id == token_id {
+            self.order_metadata
+                .markets
+                .check_observation(token_id, &MarketInputs::from(&book));
+        }
+        Ok(book)
+    }
+
+    async fn fetch_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
         let response = self
             .http_client
             .get(format!("{}/book", self.base_url))
@@ -696,6 +709,7 @@ impl ClobClient {
     pub fn clear_order_metadata(&self) {
         self.order_metadata.ticks.clear();
         self.order_metadata.risks.clear();
+        self.order_metadata.markets.clear();
         self.clear_fee_cache();
     }
 
@@ -746,6 +760,9 @@ impl ClobClient {
             .filter(|t| *t > Decimal::ZERO && *t < Decimal::ONE)
             .ok_or_else(|| PolyfillError::parse("Invalid tick size format", None))?;
 
+        self.order_metadata
+            .markets
+            .check_field(token_id, |m| m.tick_size != tick_size);
         Ok(tick_size)
     }
 
@@ -948,6 +965,9 @@ impl ClobClient {
             .as_bool()
             .ok_or_else(|| PolyfillError::parse("Invalid neg risk format", None))?;
 
+        self.order_metadata
+            .markets
+            .check_field(token_id, |m| m.neg_risk != neg_risk);
         Ok(neg_risk)
     }
 
@@ -1092,8 +1112,36 @@ impl ClobClient {
         order_args: &MarketOrderArgs,
         options: Option<&CreateOrderOptions>,
     ) -> Result<SignedOrderRequest> {
-        let order_builder = self.order_builder()?;
+        let order_args = self.market_args(order_args)?;
+        let book = self.get_order_book(&order_args.token_id).await?;
+        if book.asset_id != order_args.token_id {
+            return Err(PolyfillError::validation(
+                "Order book asset does not match the requested token",
+            ));
+        }
+        let levels = match order_args.side {
+            Side::BUY => &book.asks,
+            Side::SELL => &book.bids,
+        };
+        // REST returns the best price last. Managed books store it first.
+        let market_price = crate::orders::OrderBuilder::price_from_best(
+            levels.iter().rev().map(|l| (l.price, l.size)),
+            order_args.amount,
+            order_args.side,
+            order_args.order_type,
+        )?;
+        self.sign_market_order(
+            order_args,
+            options,
+            &MarketInputs::from(&book),
+            market_price,
+            || Ok(()),
+        )
+        .await
+    }
 
+    fn market_args(&self, order_args: &MarketOrderArgs) -> Result<MarketOrderArgs> {
+        self.order_builder()?;
         if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -1105,12 +1153,17 @@ impl ClobClient {
             order_args.builder_code = self.builder_code.clone();
         }
 
-        let book = self.get_order_book(&order_args.token_id).await?;
-        if book.asset_id != order_args.token_id {
-            return Err(PolyfillError::validation(
-                "Order book asset does not match the requested token",
-            ));
-        }
+        Ok(order_args)
+    }
+
+    async fn sign_market_order(
+        &self,
+        mut order_args: MarketOrderArgs,
+        options: Option<&CreateOrderOptions>,
+        book: &MarketInputs,
+        market_price: Decimal,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<SignedOrderRequest> {
         let options = options.copied().unwrap_or_default();
         let create_order_options = CreateOrderOptions {
             tick_size: Some(Self::validate_tick_size(
@@ -1120,23 +1173,6 @@ impl ClobClient {
             )?),
             neg_risk: Some(options.neg_risk.unwrap_or(book.neg_risk)),
         };
-
-        let levels: Vec<_> = match order_args.side {
-            Side::BUY => book.asks,
-            Side::SELL => book.bids,
-        }
-        .into_iter()
-        .map(|level| crate::types::BookLevel {
-            price: level.price,
-            size: level.size,
-        })
-        .collect();
-        let market_price = order_builder.calculate_market_price(
-            &levels,
-            order_args.amount,
-            order_args.side,
-            order_args.order_type,
-        )?;
 
         crate::orders::validate_price_limit(&order_args, market_price)?;
         let price = order_args.price_limit.unwrap_or(market_price);
@@ -1179,7 +1215,8 @@ impl ClobClient {
             }
         }
 
-        order_builder.create_market_order_with_min_size(
+        recheck()?;
+        self.order_builder()?.create_market_order_with_min_size(
             self.chain_id,
             &order_args,
             price,
@@ -2513,6 +2550,7 @@ pub type PolyfillClient = ClobClient;
 
 #[cfg(test)]
 mod tests {
+    mod local_book;
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
     use crate::types::{
         CreateOrderOptions, OrderType, PostOrderOptions, PricesHistoryInterval, RfqCreateQuote,

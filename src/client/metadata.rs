@@ -18,12 +18,14 @@ const CAPACITY: usize = 1024;
 pub(crate) struct TokenCache {
     pub(super) ticks: Cache<Decimal>,
     pub(super) risks: Cache<bool>,
+    pub(super) markets: Cache<super::local_book::MarketInputs>,
 }
 
 impl TokenCache {
     pub(crate) fn invalidate(&self, token: &str) {
         self.ticks.invalidate(token);
         self.risks.invalidate(token);
+        self.markets.invalidate(token);
     }
 
     pub(super) fn check_book(&self, book: &OrderBookSummary) {
@@ -92,6 +94,22 @@ impl<T: Clone + PartialEq> Cache<T> {
     fn invalidate(&self, key: &str) {
         if let Some(entry) = self.0.lock().pop(key) {
             entry.invalidate();
+        }
+    }
+
+    // A concurrent book read may have started before the observed change.
+    // In that case discard the pending preparation as well.
+    pub(super) fn check_field(&self, key: &str, conflicts: impl FnOnce(&T) -> bool) {
+        let entries = self.0.lock();
+        if let Some(entry) = entries.peek(key) {
+            if entry.pending.strong_count() != 0
+                || entry
+                    .cached
+                    .as_ref()
+                    .is_some_and(|(_, value)| conflicts(value))
+            {
+                entry.invalidate();
+            }
         }
     }
 

@@ -1,0 +1,152 @@
+//! Construct market orders from a managed, sequenced WebSocket book.
+use super::*;
+use crate::book::OrderBookManager;
+use crate::types::BookCursor;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct MarketInputs {
+    pub(super) market: String,
+    pub(super) tick_size: Decimal,
+    pub(super) neg_risk: bool,
+    pub(super) min_order_size: Decimal,
+}
+
+impl From<&OrderBookSummary> for MarketInputs {
+    fn from(book: &OrderBookSummary) -> Self {
+        Self {
+            market: book.market.clone(),
+            tick_size: book.tick_size,
+            neg_risk: book.neg_risk,
+            min_order_size: book.min_order_size,
+        }
+    }
+}
+
+/// Token-specific trading rules for [`ClobClient::create_market_order_from_book`].
+/// Prices, balances and fees are never stored in this path.
+#[derive(Clone, Debug)]
+pub struct PreparedMarketOrderPath {
+    token_id: String,
+    origin: String,
+    owner: std::sync::Weak<TokenCache>,
+    inputs: Snapshot<MarketInputs>,
+}
+
+impl ClobClient {
+    /// Read trading rules once from `GET /book`. Prepare after subscribing
+    /// with [`crate::WebSocketStream::with_order_metadata`]. A tick change,
+    /// disconnect, gap, conflicting metadata or explicit invalidation requires
+    /// a new path. Refresh explicitly when minimum sizes may have changed.
+    pub async fn prepare_market_order_path(
+        &self,
+        token_id: &str,
+    ) -> Result<PreparedMarketOrderPath> {
+        self.order_builder()?;
+        let inputs = self
+            .order_metadata
+            .markets
+            .get(&self.base_url, token_id, Duration::ZERO, async {
+                let book = self.fetch_order_book(token_id).await?;
+                if book.asset_id != token_id
+                    || book.market.is_empty()
+                    || book.min_order_size < Decimal::ZERO
+                {
+                    return Err(PolyfillError::validation(
+                        "Invalid market metadata for the requested token",
+                    ));
+                }
+                crate::orders::validate_price(book.tick_size, book.tick_size)?;
+                Ok(MarketInputs::from(&book))
+            })
+            .await?;
+        inputs.value()?;
+        Ok(PreparedMarketOrderPath {
+            token_id: token_id.to_owned(),
+            origin: self.base_url.clone(),
+            owner: Arc::downgrade(&self.order_metadata),
+            inputs,
+        })
+    }
+
+    /// Sign against full managed depth with no REST book fallback.
+    ///
+    /// `max_age` bounds the age of the exchange timestamp. This requires a
+    /// synchronized clock, a continuously polled feed and a sequenced book.
+    /// Balance-adjusted buys use the same fee lookups and TTL as REST orders.
+    /// A changed execution price while awaiting fees requires a new decision.
+    pub async fn create_market_order_from_book(
+        &self,
+        path: &PreparedMarketOrderPath,
+        books: &OrderBookManager,
+        args: &MarketOrderArgs,
+        max_age: Duration,
+    ) -> Result<SignedOrderRequest> {
+        if args.token_id != path.token_id
+            || path.origin != self.base_url
+            || !path.owner.ptr_eq(&Arc::downgrade(&self.order_metadata))
+        {
+            return Err(PolyfillError::validation(
+                "Market path must match this client and token",
+            ));
+        }
+        let order = self.market_args(args)?;
+        let inputs = path.inputs.value()?;
+        let quote = || {
+            books.with_book(&path.token_id, |book| {
+                if book.token_id != path.token_id
+                    || !matches!(book.ws_cursor, BookCursor::Sequenced { .. })
+                    || book.last_delta_sequence != 0
+                    || !book.is_valid()
+                {
+                    return Err(PolyfillError::validation(
+                        "A continuous, uncrossed WebSocket book is required",
+                    ));
+                }
+                let age = (chrono::Utc::now() - book.timestamp).to_std();
+                if !age.is_ok_and(|age| age <= max_age) {
+                    return Err(PolyfillError::validation(
+                        "Local book timestamp is stale or in the future",
+                    ));
+                }
+                crate::orders::OrderBuilder::price_from_best(
+                    book.market_levels(args.side),
+                    args.amount,
+                    args.side,
+                    args.order_type,
+                )
+            })
+        };
+        let price = quote()?;
+        self.sign_market_order(order, None, inputs, price, || {
+            // Never hold a book lock over a fee request or cryptographic signing.
+            if args.side == Side::BUY && args.user_usdc_balance.is_some() && quote()? != price {
+                return Err(PolyfillError::validation(
+                    "Execution price changed during fee lookup",
+                ));
+            }
+            path.inputs.value().map(|_| ())
+        })
+        .await
+    }
+
+    /// Build from managed depth and submit once using the same FOK or FAK policy.
+    pub async fn create_and_post_market_order_from_book(
+        &self,
+        path: &PreparedMarketOrderPath,
+        books: &OrderBookManager,
+        args: &MarketOrderArgs,
+        max_age: Duration,
+    ) -> Result<PostOrderResponse> {
+        let order = self
+            .create_market_order_from_book(path, books, args, max_age)
+            .await?;
+        self.post_order(
+            order,
+            Some(&PostOrderOptions {
+                order_type: args.order_type,
+                ..PostOrderOptions::default()
+            }),
+        )
+        .await
+    }
+}
