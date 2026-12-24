@@ -32,11 +32,6 @@ use std::time::Duration;
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, MarketOrderArgs as ClientMarketOrderArgs};
 
-#[derive(Debug, Clone, serde::Deserialize)]
-struct MarketByTokenResponse {
-    condition_id: String,
-}
-
 #[derive(Serialize)]
 struct TokenRequest<'a> {
     token_id: &'a str,
@@ -519,20 +514,6 @@ impl ClobClient {
         Ok(price)
     }
 
-    async fn get_market_by_token(&self, token_id: &str) -> Result<MarketByTokenResponse> {
-        let response = self
-            .http_client
-            .get(format!("{}/markets-by-token/{}", self.base_url, token_id))
-            .send()
-            .await?;
-        let response = Self::ensure_success(response).await?;
-
-        response
-            .json::<MarketByTokenResponse>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
-    }
-
     /// Get V2 CLOB-level market info for a condition ID.
     pub async fn get_clob_market_info(&self, condition_id: &str) -> Result<ClobMarketInfo> {
         let response = self
@@ -891,7 +872,14 @@ impl ClobClient {
         tick_size: Option<Decimal>,
     ) -> Result<Decimal> {
         let min_tick_size = self.get_tick_size(token_id).await?;
+        Self::validate_tick_size(token_id, tick_size, min_tick_size)
+    }
 
+    fn validate_tick_size(
+        token_id: &str,
+        tick_size: Option<Decimal>,
+        min_tick_size: Decimal,
+    ) -> Result<Decimal> {
         match tick_size {
             None => Ok(min_tick_size),
             Some(t) => {
@@ -937,9 +925,14 @@ impl ClobClient {
         price >= min_price && price <= max_price
     }
 
-    async fn get_clob_market_info_for_token(&self, token_id: &str) -> Result<ClobMarketInfo> {
-        let market = self.get_market_by_token(token_id).await?;
-        self.get_clob_market_info(&market.condition_id).await
+    async fn builder_taker_fee_rate(&self, builder_code: Option<&str>) -> Result<Decimal> {
+        match builder_code {
+            Some(code) if code != crate::orders::BYTES32_ZERO => {
+                let rate = self.get_builder_fee_rate(code).await?;
+                Ok(Decimal::from(rate.builder_taker_fee_rate_bps) / Decimal::from(10_000_u32))
+            },
+            _ => Ok(Decimal::ZERO),
+        }
     }
 
     /// Prepare reusable order-path state for repeated orders on one token.
@@ -1006,44 +999,8 @@ impl ClobClient {
         order_builder.create_order(self.chain_id, &order_args, &create_order_options)
     }
 
-    /// Calculate market price from order book
-    async fn calculate_market_price(
-        &self,
-        token_id: &str,
-        side: Side,
-        amount: Decimal,
-        order_type: OrderType,
-    ) -> Result<Decimal> {
-        let book = self.get_order_book(token_id).await?;
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
-
-        // Convert OrderSummary to BookLevel
-        let levels: Vec<crate::types::BookLevel> = match side {
-            Side::BUY => book
-                .asks
-                .into_iter()
-                .map(|s| crate::types::BookLevel {
-                    price: s.price,
-                    size: s.size,
-                })
-                .collect(),
-            Side::SELL => book
-                .bids
-                .into_iter()
-                .map(|s| crate::types::BookLevel {
-                    price: s.price,
-                    size: s.size,
-                })
-                .collect(),
-        };
-
-        order_builder.calculate_market_price(&levels, amount, side, order_type)
-    }
-
-    /// Create a market order
+    /// Create a market order using the book snapshot for prices, tick size and
+    /// negative risk. A buy with a balance also looks up fees for the book's market.
     pub async fn create_market_order(
         &self,
         order_args: &MarketOrderArgs,
@@ -1054,9 +1011,6 @@ impl ClobClient {
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
 
-        let create_order_options = self
-            .get_filled_order_options(&order_args.token_id, options)
-            .await?;
         if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -1068,14 +1022,38 @@ impl ClobClient {
             order_args.builder_code = self.builder_code.clone();
         }
 
-        let market_price = self
-            .calculate_market_price(
+        let book = self.get_order_book(&order_args.token_id).await?;
+        if book.asset_id != order_args.token_id {
+            return Err(PolyfillError::validation(
+                "Order book asset does not match the requested token",
+            ));
+        }
+        let options = options.copied().unwrap_or_default();
+        let create_order_options = CreateOrderOptions {
+            tick_size: Some(Self::validate_tick_size(
                 &order_args.token_id,
-                order_args.side,
-                order_args.amount,
-                order_args.order_type,
-            )
-            .await?;
+                options.tick_size,
+                book.tick_size,
+            )?),
+            neg_risk: Some(options.neg_risk.unwrap_or(book.neg_risk)),
+        };
+
+        let levels: Vec<_> = match order_args.side {
+            Side::BUY => book.asks,
+            Side::SELL => book.bids,
+        }
+        .into_iter()
+        .map(|level| crate::types::BookLevel {
+            price: level.price,
+            size: level.size,
+        })
+        .collect();
+        let market_price = order_builder.calculate_market_price(
+            &levels,
+            order_args.amount,
+            order_args.side,
+            order_args.order_type,
+        )?;
 
         let price = match order_args.price_limit {
             Some(limit) => {
@@ -1095,22 +1073,15 @@ impl ClobClient {
 
         if order_args.side == Side::BUY {
             if let Some(user_balance) = order_args.user_usdc_balance {
-                let market_info = self
-                    .get_clob_market_info_for_token(&order_args.token_id)
-                    .await?;
+                let (market_info, builder_taker_fee_rate) = tokio::try_join!(
+                    self.get_clob_market_info(&book.market),
+                    self.builder_taker_fee_rate(order_args.builder_code.as_deref()),
+                )?;
                 let fee_details = market_info.fd.unwrap_or(crate::types::ClobFeeDetails {
                     r: Decimal::ZERO,
                     e: 0,
                     to: false,
                 });
-                let builder_taker_fee_rate = match order_args.builder_code.as_deref() {
-                    Some(code) if code != crate::orders::BYTES32_ZERO => {
-                        let rate = self.get_builder_fee_rate(code).await?;
-                        Decimal::from(rate.builder_taker_fee_rate_bps) / Decimal::from(10_000_u32)
-                    },
-                    _ => Decimal::ZERO,
-                };
-
                 order_args.amount = crate::orders::adjust_buy_amount_for_fees(
                     order_args.amount,
                     price,
@@ -2678,15 +2649,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_market_order_accepts_price_limit_at_best_rest_level() {
         let mut server = Server::new_async().await;
-        let tick_size = server
-            .mock("GET", "/tick-size")
-            .match_query(Matcher::UrlEncoded("token_id".into(), "123".into()))
-            .with_status(200)
-            .with_header("content-type", "application/json")
-            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
-            .expect(2)
-            .create_async()
-            .await;
         let book = server
             .mock("GET", "/book")
             .match_query(Matcher::UrlEncoded("token_id".into(), "123".into()))
@@ -2740,8 +2702,126 @@ mod tests {
             assert_eq!(order.maker_amount, maker);
             assert_eq!(order.taker_amount, taker);
         }
-        tick_size.assert_async().await;
         book.assert_async().await;
+    }
+
+    fn market_order_book() -> serde_json::Value {
+        json!({
+            "market": "condition-1",
+            "asset_id": "123",
+            "timestamp": "1234567890",
+            "bids": [{"price": "0.48", "size": "100"}],
+            "asks": [{"price": "0.50", "size": "100"}],
+            "min_order_size": "1",
+            "neg_risk": true,
+            "tick_size": "0.01"
+        })
+    }
+
+    #[tokio::test]
+    async fn market_buy_uses_only_the_book_and_applicable_fees() {
+        use crate::types::MarketOrderArgs;
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let book = server
+            .mock("GET", "/book?token_id=123")
+            .with_body(market_order_book().to_string())
+            .expect(3)
+            .create_async()
+            .await;
+        let fees = server
+            .mock("GET", "/clob-markets/condition-1")
+            .with_body(r#"{"fd":{"r":"0.01","e":2}}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let code = format!("0x{}", "a".repeat(64));
+        let builder = server
+            .mock("GET", format!("/fees/builder-fees/{code}").as_str())
+            .with_body(r#"{"builder_maker_fee_rate_bps":5,"builder_taker_fee_rate_bps":12}"#)
+            .create_async()
+            .await;
+
+        let mut args = MarketOrderArgs::new("123", dec!(25), Side::BUY, OrderType::FOK);
+        args.price_limit = Some(dec!(0.50));
+        for (balance, builder_code, maker, taker) in [
+            (None, None, "25000000", "50000000"),
+            (Some(dec!(25)), None, "24960000", "49920000"),
+            (Some(dec!(25)), Some(code), "24930000", "49860000"),
+        ] {
+            args.user_usdc_balance = balance;
+            args.builder_code = builder_code;
+            let post = server.mock("POST", "/order")
+                .match_body(Matcher::PartialJson(json!({
+                    "order": {"tokenId":"123", "makerAmount":maker, "takerAmount":taker},
+                    "orderType":"FOK"
+                })))
+                .with_body(r#"{"success":true,"orderID":"1","status":"live","makingAmount":"1","takingAmount":"1"}"#)
+                .create_async().await;
+            client
+                .create_and_post_market_order(&args, None, None)
+                .await
+                .unwrap();
+            post.assert_async().await;
+        }
+        book.assert_async().await;
+        fees.assert_async().await;
+        builder.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn market_order_checks_book_token_tick_price_and_liquidity() {
+        use crate::types::MarketOrderArgs;
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_auth(&server.url());
+        let book = server
+            .mock("GET", "/book?token_id=123")
+            .with_body(market_order_book().to_string())
+            .expect(3)
+            .create_async()
+            .await;
+        let other = server
+            .mock("GET", "/book?token_id=456")
+            .with_body(market_order_book().to_string())
+            .create_async()
+            .await;
+
+        for (token, amount, tick_size, limit, reason) in [
+            ("456", dec!(1), None, None, "asset does not match"),
+            (
+                "123",
+                dec!(1),
+                Some(dec!(0.001)),
+                None,
+                "smaller than min_tick_size",
+            ),
+            (
+                "123",
+                dec!(1),
+                None,
+                Some(dec!(0.49)),
+                "violates price_limit",
+            ),
+            ("123", dec!(51), None, None, "Not enough liquidity"),
+        ] {
+            let mut args = MarketOrderArgs::new(token, amount, Side::BUY, OrderType::FOK);
+            args.price_limit = limit;
+            let opts = CreateOrderOptions {
+                tick_size,
+                neg_risk: None,
+            };
+            let error = client
+                .create_market_order(&args, Some(&opts))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        book.assert_async().await;
+        other.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
