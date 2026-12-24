@@ -458,9 +458,7 @@ impl ClobClient {
     pub async fn get_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
         let book = self.fetch_order_book(token_id).await?;
         if book.asset_id == token_id {
-            self.order_metadata
-                .markets
-                .check_observation(token_id, &MarketInputs::from(&book));
+            self.order_metadata.check_book(&book);
         }
         Ok(book)
     }
@@ -474,11 +472,7 @@ impl ClobClient {
             .await?;
         let response = Self::ensure_success(response).await?;
 
-        let book: OrderBookSummary = Self::parse_json_response(response).await?;
-        if book.asset_id == token_id {
-            self.order_metadata.check_book(&book);
-        }
-        Ok(book)
+        Self::parse_json_response(response).await
     }
 
     /// Get midpoint for a token

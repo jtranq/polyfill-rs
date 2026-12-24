@@ -56,6 +56,9 @@ impl ClobClient {
                     ));
                 }
                 crate::orders::validate_price(book.tick_size, book.tick_size)?;
+                // This fetch supplies the market cache itself. Comparing it with
+                // its previous value here would invalidate our own refresh.
+                self.order_metadata.check_limit_inputs(&book);
                 Ok(MarketInputs::from(&book))
             })
             .await?;

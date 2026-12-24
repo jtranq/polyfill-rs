@@ -1,5 +1,6 @@
 //! Bounded per-client metadata. Invalidation detaches pending reads as well as
 //! completed values so an old HTTP response cannot repopulate a new entry.
+use super::local_book::MarketInputs;
 use crate::errors::{PolyfillError, Result};
 use crate::types::OrderBookSummary;
 use lru::LruCache;
@@ -18,7 +19,7 @@ const CAPACITY: usize = 1024;
 pub(crate) struct TokenCache {
     pub(super) ticks: Cache<Decimal>,
     pub(super) risks: Cache<bool>,
-    pub(super) markets: Cache<super::local_book::MarketInputs>,
+    pub(super) markets: Cache<MarketInputs>,
 }
 
 impl TokenCache {
@@ -29,6 +30,12 @@ impl TokenCache {
     }
 
     pub(super) fn check_book(&self, book: &OrderBookSummary) {
+        self.check_limit_inputs(book);
+        self.markets
+            .check_observation(&book.asset_id, &MarketInputs::from(book));
+    }
+
+    pub(super) fn check_limit_inputs(&self, book: &OrderBookSummary) {
         self.ticks
             .check_observation(&book.asset_id, &book.tick_size);
         self.risks.check_observation(&book.asset_id, &book.neg_risk);

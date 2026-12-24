@@ -215,3 +215,81 @@ async fn book_and_metadata_are_checked_again_after_waiting_for_fees() {
     }
     fees.assert_async().await;
 }
+
+#[tokio::test]
+async fn bulk_books_invalidate_prepared_paths_when_the_minimum_size_changes() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url());
+    let book = server
+        .mock("GET", "/book?token_id=123")
+        .with_body(market_order_book().to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    let path = client.prepare_market_order_path("123").await.unwrap();
+    let books = OrderBookManager::new(1);
+    books.apply_book_update(&snapshot()).unwrap();
+    let args = MarketOrderArgs::new("123", dec!(20), Side::SELL, OrderType::FOK);
+    client
+        .create_market_order_from_book(&path, &books, &args, AGE)
+        .await
+        .unwrap();
+
+    let mut changed = market_order_book();
+    changed["min_order_size"] = json!("1000");
+    let bulk = server
+        .mock("POST", "/books")
+        .match_body(Matcher::Json(json!([{"token_id":"123"}])))
+        .with_body(json!([changed]).to_string())
+        .create_async()
+        .await;
+    client.get_order_books(&["123".into()]).await.unwrap();
+
+    let result = client
+        .create_market_order_from_book(&path, &books, &args, AGE)
+        .await;
+    assert!(
+        matches!(result, Err(PolyfillError::Validation { .. })),
+        "The old path must stop signing after /books changes the minimum"
+    );
+    book.assert_async().await;
+    bulk.assert_async().await;
+}
+
+#[tokio::test]
+async fn refreshing_market_rules_replaces_the_previous_path_in_one_read() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url());
+    let original = server
+        .mock("GET", "/book?token_id=123")
+        .with_body(market_order_book().to_string())
+        .create_async()
+        .await;
+    let old = client.prepare_market_order_path("123").await.unwrap();
+    original.assert_async().await;
+    original.remove_async().await;
+
+    let mut changed = market_order_book();
+    changed["min_order_size"] = json!("10");
+    let updated = server
+        .mock("GET", "/book?token_id=123")
+        .with_body(changed.to_string())
+        .expect(1)
+        .create_async()
+        .await;
+    let new = client.prepare_market_order_path("123").await.unwrap();
+    let books = OrderBookManager::new(1);
+    books.apply_book_update(&snapshot()).unwrap();
+    let args = MarketOrderArgs::new("123", dec!(20), Side::SELL, OrderType::FOK);
+    assert!(matches!(
+        client
+            .create_market_order_from_book(&old, &books, &args, AGE)
+            .await,
+        Err(PolyfillError::Validation { .. })
+    ));
+    client
+        .create_market_order_from_book(&new, &books, &args, AGE)
+        .await
+        .unwrap();
+    updated.assert_async().await;
+}
