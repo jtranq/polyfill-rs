@@ -133,6 +133,25 @@ Two snapshots can share a millisecond timestamp and an empty `hash` even when th
 
 Keep polling the stream. If a change skips a number, loses its sequence or starts a new epoch, the applier clears that outcome and resubscribes for a fresh snapshot. Custom transports using `WsBookUpdateProcessor` must resubscribe for each ID in `WsBookApplyStats::resync_assets`. Read `OrderBook::ws_cursor` for the current position. The existing `sequence` field still tracks legacy deltas.
 
+For automatic market feed recovery, start with a new stream and keep polling it.
+
+```rust
+use futures::StreamExt;
+use polyfill_rs::{BookStreamEvent, ReconnectConfig, WebSocketStream};
+
+let mut feed = WebSocketStream::new(market_url)
+    .with_order_metadata(&client)
+    .reconnecting_books(&books, assets, ReconnectConfig::default())?;
+while let Some(event) = feed.next().await {
+    match event? {
+        BookStreamEvent::Update { ready: true, .. } => { /* check freshness and sequence */ }
+        _ => { /* pause trading */ }
+    }
+}
+```
+
+The feed clears the books on disconnect and requests new snapshots for all assets on each connection. It retries with backoff on transport failures and after 30 seconds without a text `PONG` or a required snapshot. An exhausted retry budget ends the stream with an error. Dropping a book applier also clears its subscribed books. Account state needs separate recovery. Reconcile open orders and fills before resuming a strategy.
+
 Book sizes retain six decimal places. Use the `Decimal` views such as `best_bid()` for full precision. The `FastBookLevel` views still use four decimal places and truncate smaller fractions.
 
 **Key Performance Optimizations:**

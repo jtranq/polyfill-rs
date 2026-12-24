@@ -3,6 +3,9 @@
 //! This module provides high-performance streaming capabilities for
 //! real-time market data and order updates.
 
+mod reconnect;
+pub use reconnect::BookStreamEvent;
+
 use crate::client::metadata::TokenCache;
 use crate::errors::{PolyfillError, Result};
 use crate::types::*;
@@ -81,7 +84,7 @@ pub struct StreamStats {
     pub reconnect_count: u32,
 }
 
-/// Legacy reconnection settings, not used by the terminal WebSocket streams.
+/// Retry policy for [`WebSocketStream::reconnecting_books`].
 #[derive(Debug, Clone)]
 pub struct ReconnectConfig {
     pub max_retries: u32,
@@ -618,6 +621,12 @@ impl<'a> WebSocketBookApplier<'a> {
         self.stream.stats.messages_received += 1;
         self.stream.stats.last_message_time = Some(Utc::now());
         Ok(stats)
+    }
+}
+
+impl Drop for WebSocketBookApplier<'_> {
+    fn drop(&mut self) {
+        self.invalidate_books();
     }
 }
 
