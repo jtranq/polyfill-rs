@@ -806,7 +806,13 @@ impl PostOrder {
     }
 }
 
-/// Typed response from `POST /order`.
+fn null_as_default<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<T, D::Error> {
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// Typed response from `POST /order` or one entry in `POST /orders`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PostOrderResponse {
@@ -816,11 +822,15 @@ pub struct PostOrderResponse {
     pub status: String,
     pub making_amount: String,
     pub taking_amount: String,
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        alias = "transactionHashes"
+    )]
     pub transactions_hashes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default", alias = "tradeIDs")]
     pub trade_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub error_msg: String,
 }
 
