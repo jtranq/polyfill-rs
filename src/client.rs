@@ -3,7 +3,10 @@
 //! This module provides a production-ready client for interacting with
 //! Polymarket, optimized for high-frequency trading environments.
 
-mod in_flight;
+pub(crate) mod metadata;
+
+use metadata::{Cache, Snapshot, TokenCache};
+use std::sync::Arc;
 
 use crate::auth::{
     create_l1_headers, create_l2_headers, create_l2_headers_with_body_bytes, PreparedApiCredentials,
@@ -114,10 +117,19 @@ pub struct ClobClient {
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
     order_builder: Option<crate::orders::OrderBuilder>,
-    tick_sizes: in_flight::InFlight<Decimal>,
-    risk_flags: in_flight::InFlight<bool>,
+    pub(crate) order_metadata: Arc<TokenCache>,
+    order_metadata_ttl: Duration,
+    market_fees: Cache<Option<crate::types::ClobFeeDetails>>,
+    builder_fees: Cache<u32>,
+    fee_cache_ttl: Duration,
     #[allow(dead_code)]
     connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
+}
+
+struct ResolvedOptions {
+    options: CreateOrderOptions,
+    tick: Snapshot<Decimal>,
+    risk: Option<Snapshot<bool>>,
 }
 
 #[derive(Default)]
@@ -232,8 +244,11 @@ impl ClobClient {
             api_creds: auth.api_creds,
             builder_code: auth.builder_code,
             order_builder,
-            tick_sizes: Default::default(),
-            risk_flags: Default::default(),
+            order_metadata: Arc::default(),
+            order_metadata_ttl: Duration::from_secs(1),
+            market_fees: Cache::default(),
+            builder_fees: Cache::default(),
+            fee_cache_ttl: Duration::ZERO,
             connection_manager,
         }
     }
@@ -446,7 +461,11 @@ impl ClobClient {
             .await?;
         let response = Self::ensure_success(response).await?;
 
-        Self::parse_json_response(response).await
+        let book: OrderBookSummary = Self::parse_json_response(response).await?;
+        if book.asset_id == token_id {
+            self.order_metadata.check_book(&book);
+        }
+        Ok(book)
     }
 
     /// Get midpoint for a token
@@ -516,6 +535,12 @@ impl ClobClient {
 
     /// Get V2 CLOB-level market info for a condition ID.
     pub async fn get_clob_market_info(&self, condition_id: &str) -> Result<ClobMarketInfo> {
+        let market = self.fetch_clob_market_info(condition_id).await?;
+        self.market_fees.check_observation(condition_id, &market.fd);
+        Ok(market)
+    }
+
+    async fn fetch_clob_market_info(&self, condition_id: &str) -> Result<ClobMarketInfo> {
         let response = self
             .http_client
             .get(format!("{}/clob-markets/{}", self.base_url, condition_id))
@@ -531,6 +556,13 @@ impl ClobClient {
 
     /// Get V2 builder fee rates for a bytes32 builder code.
     pub async fn get_builder_fee_rate(&self, builder_code: &str) -> Result<BuilderFeeRateResponse> {
+        let rate = self.fetch_builder_fee_rate(builder_code).await?;
+        self.builder_fees
+            .check_observation(builder_code, &rate.builder_taker_fee_rate_bps);
+        Ok(rate)
+    }
+
+    async fn fetch_builder_fee_rate(&self, builder_code: &str) -> Result<BuilderFeeRateResponse> {
         crate::orders::validate_bytes32_hex("builder_code", builder_code)?;
 
         let signer = self
@@ -639,11 +671,57 @@ impl ClobClient {
         Ok(response.json::<PricesHistoryResponse>().await?)
     }
 
-    /// Get the minimum tick size for a token.
-    /// Concurrent reads of the same token share a request until it completes.
+    /// Reuse the minimum tick and negative risk flag for limit orders for up to
+    /// this duration (one second by default). Use `Duration::ZERO` to refresh
+    /// every time. Explicit lookups and path preparation always request fresh data.
+    pub fn with_order_metadata_ttl(mut self, ttl: Duration) -> Self {
+        self.order_metadata_ttl = ttl;
+        self
+    }
+
+    /// Opt in to reusing fee rates for balance-adjusted market buys.
+    /// The default is zero. A rate increase during this interval can cause a buy
+    /// to exceed its intended budget. Books and balances are never cached.
+    pub fn with_fee_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.fee_cache_ttl = ttl;
+        self
+    }
+
+    /// Invalidate pending reads, cached metadata and prepared paths for one token.
+    pub fn invalidate_order_metadata(&self, token_id: &str) {
+        self.order_metadata.invalidate(token_id);
+    }
+
+    /// Invalidate all order metadata, including prepared paths and fee rates.
+    pub fn clear_order_metadata(&self) {
+        self.order_metadata.ticks.clear();
+        self.order_metadata.risks.clear();
+        self.clear_fee_cache();
+    }
+
+    /// Refresh fee rates on the next balance-adjusted buy.
+    pub fn clear_fee_cache(&self) {
+        self.market_fees.clear();
+        self.builder_fees.clear();
+    }
+
+    /// Fetch the minimum tick size and refresh the limit-order cache.
     pub async fn get_tick_size(&self, token_id: &str) -> Result<Decimal> {
-        self.tick_sizes
-            .get(token_id, self.fetch_tick_size(token_id))
+        Ok(*self
+            .tick_snapshot(token_id, Duration::ZERO)
+            .await?
+            .value()?)
+    }
+
+    async fn tick_snapshot(&self, token_id: &str, ttl: Duration) -> Result<Snapshot<Decimal>> {
+        self.order_metadata
+            .ticks
+            .get(
+                &self.base_url,
+                token_id,
+                ttl,
+                self.fetch_tick_size(token_id),
+            )
             .await
     }
 
@@ -663,8 +741,9 @@ impl ClobClient {
             .or_else(|| {
                 tick_size_response["minimum_tick_size"]
                     .as_f64()
-                    .map(|f| Decimal::from_f64(f).unwrap_or(Decimal::ZERO))
+                    .and_then(Decimal::from_f64)
             })
+            .filter(|t| *t > Decimal::ZERO && *t < Decimal::ONE)
             .ok_or_else(|| PolyfillError::parse("Invalid tick size format", None))?;
 
         Ok(tick_size)
@@ -840,11 +919,18 @@ impl ClobClient {
             .body(body_bytes)
     }
 
-    /// Get the negative risk flag for a token.
-    /// Concurrent reads of the same token share a request until it completes.
+    /// Fetch the negative risk flag and refresh the limit-order cache.
     pub async fn get_neg_risk(&self, token_id: &str) -> Result<bool> {
-        self.risk_flags
-            .get(token_id, self.fetch_neg_risk(token_id))
+        Ok(*self
+            .risk_snapshot(token_id, Duration::ZERO)
+            .await?
+            .value()?)
+    }
+
+    async fn risk_snapshot(&self, token_id: &str, ttl: Duration) -> Result<Snapshot<bool>> {
+        self.order_metadata
+            .risks
+            .get(&self.base_url, token_id, ttl, self.fetch_neg_risk(token_id))
             .await
     }
 
@@ -863,16 +949,6 @@ impl ClobClient {
             .ok_or_else(|| PolyfillError::parse("Invalid neg risk format", None))?;
 
         Ok(neg_risk)
-    }
-
-    /// Resolve tick size for an order
-    async fn resolve_tick_size(
-        &self,
-        token_id: &str,
-        tick_size: Option<Decimal>,
-    ) -> Result<Decimal> {
-        let min_tick_size = self.get_tick_size(token_id).await?;
-        Self::validate_tick_size(token_id, tick_size, min_tick_size)
     }
 
     fn validate_tick_size(
@@ -900,26 +976,34 @@ impl ClobClient {
         }
     }
 
-    /// Get filled order options
     async fn get_filled_order_options(
         &self,
         token_id: &str,
         options: Option<&CreateOrderOptions>,
-    ) -> Result<CreateOrderOptions> {
-        let (tick_size, neg_risk) = match options {
-            Some(o) => (o.tick_size, o.neg_risk),
-            None => (None, None),
+        ttl: Duration,
+    ) -> Result<ResolvedOptions> {
+        let requested = options.copied().unwrap_or_default();
+        let tick = self.tick_snapshot(token_id, ttl);
+        let (tick, risk) = if requested.neg_risk.is_some() {
+            (tick.await?, None)
+        } else {
+            let (tick, risk) = tokio::try_join!(tick, self.risk_snapshot(token_id, ttl))?;
+            (tick, Some(risk))
         };
-
-        let tick = self.resolve_tick_size(token_id, tick_size);
-        let (tick_size, neg_risk) = match neg_risk {
-            Some(nr) => (tick.await?, nr),
-            None => tokio::try_join!(tick, self.get_neg_risk(token_id))?,
+        // Check both snapshots after the join. One may have changed while the
+        // other request was outstanding. Never cache a caller's overrides.
+        let tick_size = Self::validate_tick_size(token_id, requested.tick_size, *tick.value()?)?;
+        let neg_risk = match &risk {
+            Some(snapshot) => Some(*snapshot.value()?),
+            None => requested.neg_risk,
         };
-
-        Ok(CreateOrderOptions {
-            tick_size: Some(tick_size),
-            neg_risk: Some(neg_risk),
+        Ok(ResolvedOptions {
+            options: CreateOrderOptions {
+                tick_size: Some(tick_size),
+                neg_risk,
+            },
+            tick,
+            risk,
         })
     }
 
@@ -929,27 +1013,28 @@ impl ClobClient {
             .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))
     }
 
-    async fn builder_taker_fee_rate(&self, builder_code: Option<&str>) -> Result<Decimal> {
-        match builder_code {
-            Some(code) if code != crate::orders::BYTES32_ZERO => {
-                let rate = self.get_builder_fee_rate(code).await?;
-                Ok(Decimal::from(rate.builder_taker_fee_rate_bps) / Decimal::from(10_000_u32))
-            },
-            _ => Ok(Decimal::ZERO),
-        }
+    async fn builder_taker_fee_rate(
+        &self,
+        builder_code: Option<&str>,
+    ) -> Result<Option<Snapshot<u32>>> {
+        let Some(code) = builder_code.filter(|code| *code != crate::orders::BYTES32_ZERO) else {
+            return Ok(None);
+        };
+        self.builder_fees
+            .get(&self.base_url, code, self.fee_cache_ttl, async {
+                let rate = self.fetch_builder_fee_rate(code).await?;
+                Ok(rate.builder_taker_fee_rate_bps)
+            })
+            .await
+            .map(Some)
     }
 
-    /// Prepare reusable order-path state for repeated orders on one token.
+    /// Fetch fresh order metadata and prepare a reusable signing path for one token.
+    /// Concurrent requests share outstanding reads. If invalidated during a lookup,
+    /// preparation fails and the next call starts a fresh lookup.
     ///
-    /// Concurrent preparations share outstanding reads for the same token. If
-    /// metadata changes during preparation, discard those results and start
-    /// again once the earlier reads have finished or been cancelled.
-    ///
-    /// This resolves tick-size/neg-risk once, then caches fixed order-path inputs such as the
-    /// parsed token ID, exchange address, normalized bytes32 values, and EIP-712 domain.
-    /// Reuse the result with [`Self::create_and_post_prepared_order`].
-    /// Invalidate it and call this method again after metadata changes or a
-    /// missed market update. Pass `None` for `options` to fetch both values.
+    /// Prepared paths keep their inputs beyond the automatic cache TTL. Explicit
+    /// invalidation, observed changes and cache eviction disable affected paths.
     pub async fn prepare_order_path(
         &self,
         token_id: &str,
@@ -959,17 +1044,23 @@ impl ClobClient {
     ) -> Result<crate::orders::PreparedOrderPath> {
         let order_builder = self.order_builder()?;
 
-        let create_order_options = self.get_filled_order_options(token_id, options).await?;
+        let resolved = self
+            .get_filled_order_options(token_id, options, Duration::ZERO)
+            .await?;
+        let create_order_options = resolved.options;
         let builder_code = builder_code.or(self.builder_code.as_deref());
 
-        order_builder.prepare_order_path(
+        let mut path = order_builder.prepare_order_path(
             self.chain_id,
             token_id,
             create_order_options.tick_size.expect("Should be filled"),
             create_order_options.neg_risk.expect("Should be filled"),
             builder_code,
             metadata,
-        )
+        )?;
+        path.invalidated = resolved.tick.invalidated;
+        path.risk_invalidated = resolved.risk.map(|risk| risk.invalidated);
+        Ok(path)
     }
 
     /// Sign a limit order at an exact multiple of the tick size.
@@ -981,8 +1072,9 @@ impl ClobClient {
         let order_builder = self.order_builder()?;
 
         let create_order_options = self
-            .get_filled_order_options(&order_args.token_id, options)
-            .await?;
+            .get_filled_order_options(&order_args.token_id, options, self.order_metadata_ttl)
+            .await?
+            .options;
         let mut order_args = order_args.clone();
         if order_args.builder_code.is_none() {
             order_args.builder_code = self.builder_code.clone();
@@ -1055,15 +1147,27 @@ impl ClobClient {
 
         if order_args.side == Side::BUY {
             if let Some(user_balance) = order_args.user_usdc_balance {
-                let (market_info, builder_taker_fee_rate) = tokio::try_join!(
-                    self.get_clob_market_info(&book.market),
+                let (market, builder) = tokio::try_join!(
+                    self.market_fees
+                        .get(&self.base_url, &book.market, self.fee_cache_ttl, async {
+                            self.fetch_clob_market_info(&book.market)
+                                .await
+                                .map(|info| info.fd)
+                        }),
                     self.builder_taker_fee_rate(order_args.builder_code.as_deref()),
                 )?;
-                let fee_details = market_info.fd.unwrap_or(crate::types::ClobFeeDetails {
-                    r: Decimal::ZERO,
-                    e: 0,
-                    to: false,
-                });
+                let builder_taker_fee_rate = match builder {
+                    Some(snapshot) => Decimal::from(*snapshot.value()?) / Decimal::from(10_000_u32),
+                    None => Decimal::ZERO,
+                };
+                let fee_details = market
+                    .value()?
+                    .clone()
+                    .unwrap_or(crate::types::ClobFeeDetails {
+                        r: Decimal::ZERO,
+                        e: 0,
+                        to: false,
+                    });
                 order_args.amount = crate::orders::adjust_buy_amount_for_fees(
                     order_args.amount,
                     price,
@@ -1137,12 +1241,28 @@ impl ClobClient {
         );
 
         let response = req.send().await?;
-        let response = Self::ensure_success(response).await?;
-
-        response
-            .json::<PostOrderResponse>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
+        let result = match Self::ensure_success(response).await {
+            Ok(response) => response
+                .json::<PostOrderResponse>()
+                .await
+                .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None)),
+            Err(err) => Err(err),
+        };
+        // A rejection can mean the server's tick or fees changed. Never retry a POST.
+        if matches!(
+            &result,
+            Err(PolyfillError::Api {
+                status: 400..=499,
+                ..
+            })
+        ) || result.as_ref().is_ok_and(|response| !response.success)
+        {
+            self.invalidate_order_metadata(&body.order.token_id);
+            if !self.fee_cache_ttl.is_zero() {
+                self.clear_fee_cache();
+            }
+        }
+        result
     }
 
     /// Sign a limit order locally and submit it with one POST.
@@ -1609,10 +1729,14 @@ impl ClobClient {
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
         let response = Self::ensure_success(response).await?;
 
-        response
+        let books = response
             .json::<Vec<OrderBookSummary>>()
             .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))?;
+        for book in &books {
+            self.order_metadata.check_book(book);
+        }
+        Ok(books)
     }
 
     /// Get single order by ID
@@ -3050,6 +3174,174 @@ mod tests {
             ClobClient::validate_tick_size("123", Some(dec!(0.005)), dec!(0.0025)).unwrap(),
             dec!(0.005)
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_limits_reuse_server_metadata_and_validate_overrides() {
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_auth(&server.url());
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .create_async()
+            .await;
+        let args = ClientOrderArgs::new("123", dec!(0.51), dec!(10), Side::BUY);
+        let mut opts = CreateOrderOptions {
+            tick_size: Some(dec!(0.1)),
+            neg_risk: Some(true),
+        };
+        // The supplied tick rejects this price but must not replace the server's minimum.
+        assert!(client.create_order(&args, Some(&opts)).await.is_err());
+        let orders =
+            futures::future::join_all((0..8).map(|_| client.create_order(&args, None))).await;
+        assert!(orders.iter().all(Result::is_ok));
+        let order = client.create_order(&args, None).await.unwrap();
+        assert_eq!(order.maker_amount, "5100000");
+        opts.tick_size = Some(dec!(0.001));
+        assert!(client.create_order(&args, Some(&opts)).await.is_err());
+        tick.assert_async().await;
+        risk.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn explicit_reads_refresh_the_cache_and_retire_changed_paths() {
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_auth(&server.url());
+        server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.001"}"#)
+            .create_async()
+            .await;
+        let opts = CreateOrderOptions {
+            tick_size: None,
+            neg_risk: Some(false),
+        };
+        let path = client
+            .prepare_order_path("123", Some(&opts), None, None)
+            .await
+            .unwrap();
+        server.reset();
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        assert_eq!(client.get_tick_size("123").await.unwrap(), dec!(0.01));
+        assert!(path
+            .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+            .is_err());
+        let mut args = ClientOrderArgs::new("123", dec!(0.005), dec!(10), Side::BUY);
+        assert!(client.create_order(&args, Some(&opts)).await.is_err());
+        args.price = dec!(0.50);
+        client.create_order(&args, Some(&opts)).await.unwrap();
+        tick.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn book_changes_and_rejections_invalidate_without_reposting() {
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .expect(3)
+            .create_async()
+            .await;
+        let path = client
+            .prepare_order_path("123", None, None, None)
+            .await
+            .unwrap();
+        server
+            .mock("GET", "/book?token_id=123")
+            .with_body(market_order_book().to_string())
+            .create_async()
+            .await;
+        // The live book reports negative risk even though the cached flag is false.
+        client.get_order_book("123").await.unwrap();
+        assert!(path
+            .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+            .is_err());
+        let post = server
+            .mock("POST", "/order")
+            .with_status(400)
+            .with_body(r#"{"error":"invalid tick size"}"#)
+            .create_async()
+            .await;
+        let args = ClientOrderArgs::new("123", dec!(0.5), dec!(10), Side::BUY);
+        let err = client
+            .create_and_post_order(&args, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PolyfillError::Api { status: 400, .. }));
+        client.create_order(&args, None).await.unwrap();
+        tick.assert_async().await;
+        risk.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn fee_caching_is_optional_and_never_reuses_books_or_balances() {
+        use crate::types::MarketOrderArgs;
+        use rust_decimal_macros::dec;
+        use std::time::Duration;
+
+        for (ttl, reads) in [(Duration::ZERO, 3), (Duration::from_secs(60), 2)] {
+            let mut server = Server::new_async().await;
+            let client = create_test_client_with_l2_auth(&server.url()).with_fee_cache_ttl(ttl);
+            let book = server
+                .mock("GET", "/book?token_id=123")
+                .with_body(market_order_book().to_string())
+                .expect(3)
+                .create_async()
+                .await;
+            let fees = server
+                .mock("GET", "/clob-markets/condition-1")
+                .with_body(r#"{"fd":{"r":"0.01","e":2}}"#)
+                .expect(reads)
+                .create_async()
+                .await;
+            let code = format!("0x{}", "a".repeat(64));
+            let builder = server
+                .mock("GET", format!("/fees/builder-fees/{code}").as_str())
+                .with_body(r#"{"builder_maker_fee_rate_bps":5,"builder_taker_fee_rate_bps":12}"#)
+                .expect(reads)
+                .create_async()
+                .await;
+            let mut args = MarketOrderArgs::new("123", dec!(25), Side::BUY, OrderType::FOK);
+            args.builder_code = Some(code);
+            for (i, balance, expected) in [
+                (0, dec!(25), "24930000"),
+                (1, dec!(24.0588), "24000000"),
+                (2, dec!(30), "25000000"),
+            ] {
+                if i == 2 {
+                    client.clear_fee_cache();
+                }
+                args.user_usdc_balance = Some(balance);
+                let order = client.create_market_order(&args, None).await.unwrap();
+                assert_eq!(order.maker_amount, expected);
+            }
+            book.assert_async().await;
+            fees.assert_async().await;
+            builder.assert_async().await;
+        }
     }
 
     #[tokio::test]

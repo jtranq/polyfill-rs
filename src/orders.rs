@@ -77,8 +77,8 @@ pub struct OrderBuilder {
 
 /// Signing inputs for one token. Clones share the same invalidation flag.
 ///
-/// This snapshot does not track market changes. Call [`Self::invalidate`] when
-/// the tick size or risk settings change and prepare a new path before trading.
+/// Paths prepared by a client share its invalidation state. If you handle your
+/// own market updates, call [`Self::invalidate`] when the tick or risk changes.
 #[derive(Clone)]
 pub struct PreparedOrderPath {
     builder: OrderBuilder,
@@ -86,7 +86,8 @@ pub struct PreparedOrderPath {
     token_id: String,
     token_id_u256: U256,
     tick_size: Decimal,
-    invalidated: Arc<AtomicBool>,
+    pub(crate) invalidated: Arc<AtomicBool>,
+    pub(crate) risk_invalidated: Option<Arc<AtomicBool>>,
     round_config: RoundConfig,
     domain: PreparedOrderDomain,
     builder_bytes: B256,
@@ -388,6 +389,7 @@ impl OrderBuilder {
             token_id_u256,
             tick_size,
             invalidated: Arc::new(AtomicBool::new(false)),
+            risk_invalidated: None,
             round_config,
             domain,
             builder_bytes,
@@ -702,14 +704,22 @@ impl PreparedOrderPath {
         &self.token_id
     }
 
-    /// Prevent new orders through this path and all its clones.
+    /// Prevent new orders through all paths sharing this metadata.
     /// Orders already being signed or submitted are unaffected.
     pub fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
+        if let Some(risk) = &self.risk_invalidated {
+            risk.store(true, Ordering::Release);
+        }
     }
 
     fn validate(&self, price: Decimal) -> Result<()> {
-        if self.invalidated.load(Ordering::Acquire) {
+        if self.invalidated.load(Ordering::Acquire)
+            || self
+                .risk_invalidated
+                .as_ref()
+                .is_some_and(|risk| risk.load(Ordering::Acquire))
+        {
             return Err(PolyfillError::validation(
                 "Prepared order path has been invalidated",
             ));

@@ -50,7 +50,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Repeated limit orders
 
-For repeated orders on one token, call `prepare_order_path` once on an authenticated client. It fetches the tick size and negative risk flag. Each call to `create_and_post_prepared_order` then checks the price locally, signs the order and sends only `POST /order`.
+On the same client, `create_order` and `create_and_post_order` reuse a token's minimum tick size and negative risk flag for one second. The next order after expiry refreshes both in parallel. Concurrent callers share outstanding reads. Your per-order overrides never become cached defaults. Use `client.with_order_metadata_ttl(std::time::Duration::ZERO)` to fetch fresh values on every order. Explicit calls to `get_tick_size`, `get_neg_risk` and `prepare_order_path` refresh the fields they request.
+
+A tick can change before the cache expires. Connect your market stream to the same client before subscribing and keep polling it. This also works with `into_book_applier`.
+
+```rust
+let mut feed = polyfill_rs::WebSocketStream::new(market_url).with_order_metadata(&client);
+feed.subscribe_market_channel(vec![token_id.to_owned()]).await?;
+```
+
+The stream invalidates affected tokens on tick changes and disconnects. The managed book applier also invalidates them on sequence gaps. With a custom feed, call `client.invalidate_order_metadata(token_id)` on changes or `client.clear_order_metadata()` after missed updates. Conflicting REST books and order rejections also invalidate cached values. The client never retries a submission automatically.
+
+For a limit order that always signs locally, call `prepare_order_path` once on an authenticated client. Each call to `create_and_post_prepared_order` then checks the price locally, signs the order and sends only `POST /order`.
 
 ```rust
 use polyfill_rs::Side;
@@ -64,7 +75,9 @@ for price in [Decimal::new(45, 2), Decimal::new(46, 2)] {
 }
 ```
 
-The path keeps its original settings until you replace it. Call `path.invalidate()` when a `tick_size_change` event matches `path.token_id()`, when the risk setting changes or when you may have missed updates during a disconnect. This disables new orders through all clones. Prepare a new path before resuming. Invalidation does not cancel orders already in progress.
+Prepared paths keep their inputs beyond the one-second expiry. Calling `path.invalidate()` disables paths sharing those inputs. A metadata change, failed refresh or eviction from the client's 1,024-entry cache for either field also disables affected paths. Prepare a new path before resuming. An invalidated lookup returns an error and cannot overwrite a later refresh. Orders already being signed or submitted are unaffected.
+
+Market orders always fetch a fresh book. Balance-adjusted buys fetch fresh fee rates by default. To reuse market rates by condition and builder rates by code, set `client.with_fee_cache_ttl(duration)`. A fee increase within that interval can push the total above the intended budget. Call `client.clear_fee_cache()` to force a refresh.
 
 ## Performance Comparison
 

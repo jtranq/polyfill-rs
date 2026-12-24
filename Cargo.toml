@@ -60,6 +60,7 @@ url = "2.5"
 bytes = "1.11.1"
 rand = "0.8"
 parking_lot = "0.12"
+lru = "0.16.4"
 
 # Optional WebSocket support for streaming
 tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls"] }

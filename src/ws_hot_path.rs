@@ -9,6 +9,7 @@
 //! make the *processing* layer allocation-free so we can enforce it with tests.
 
 use crate::book::{Micros, OrderBookManager, ParsedBookLevel, SnapshotHeader};
+use crate::client::metadata::TokenCache;
 use crate::errors::{PolyfillError, Result};
 use crate::types::{ChangeAction, Price, Side, MAX_PRICE_TICKS, MIN_PRICE_TICKS};
 use simd_json::prelude::{ValueAsScalar, ValueIntoString};
@@ -56,7 +57,7 @@ impl WsBookUpdateProcessor {
         bytes: &mut [u8],
         books: &OrderBookManager,
     ) -> Result<WsBookApplyStats> {
-        self.process_subscribed(bytes, books, None)
+        self.process_subscribed(bytes, books, None, None)
     }
 
     pub(crate) fn process_subscribed(
@@ -64,6 +65,7 @@ impl WsBookUpdateProcessor {
         bytes: &mut [u8],
         books: &OrderBookManager,
         assets: Option<&HashSet<String>>,
+        metadata: Option<&TokenCache>,
     ) -> Result<WsBookApplyStats> {
         let mut tape = self
             .tape
@@ -74,7 +76,7 @@ impl WsBookUpdateProcessor {
         let result = match simd_json::fill_tape(bytes, &mut self.buffers, &mut tape) {
             Ok(()) => {
                 let root = tape.as_value();
-                process_root_value(root, books, assets, &mut self.parsed_levels)
+                process_root_value(root, books, assets, &mut self.parsed_levels, metadata)
             },
             Err(e) => Err(PolyfillError::parse(
                 "Failed to parse WebSocket JSON",
@@ -103,14 +105,15 @@ fn process_root_value(
     books: &OrderBookManager,
     assets: Option<&HashSet<String>>,
     parsed_levels: &mut Vec<ParsedBookLevel>,
+    metadata: Option<&TokenCache>,
 ) -> Result<WsBookApplyStats> {
     let mut stats = WsBookApplyStats::default();
     if let Some(obj) = value.as_object() {
-        process_stream_object(obj, books, assets, parsed_levels, &mut stats)?;
+        process_stream_object(obj, books, assets, parsed_levels, &mut stats, metadata)?;
     } else if let Some(arr) = value.as_array() {
         for elem in arr.iter() {
             if let Some(obj) = elem.as_object() {
-                process_stream_object(obj, books, assets, parsed_levels, &mut stats)?;
+                process_stream_object(obj, books, assets, parsed_levels, &mut stats, metadata)?;
             }
         }
     }
@@ -123,12 +126,19 @@ fn process_stream_object(
     assets: Option<&HashSet<String>>,
     parsed_levels: &mut Vec<ParsedBookLevel>,
     stats: &mut WsBookApplyStats,
+    metadata: Option<&TokenCache>,
 ) -> Result<()> {
-    let Some(event @ ("book" | "price_change")) =
+    let Some(event @ ("book" | "price_change" | "tick_size_change")) =
         obj.get("event_type").and_then(|v| v.into_string())
     else {
         return Ok(());
     };
+    if event == "tick_size_change" {
+        if let Some(cache) = metadata {
+            cache.invalidate(asset_id(&obj)?);
+        }
+        return Ok(());
+    }
     let timestamp = obj
         .get("timestamp")
         .and_then(parse_u64)
@@ -139,7 +149,15 @@ fn process_stream_object(
             .get("price_changes")
             .and_then(|v| v.as_array())
             .ok_or_else(|| PolyfillError::parse("Missing or invalid price_changes", None))?;
-        return apply_changes(changes, timestamp, books, assets, parsed_levels, stats);
+        return apply_changes(
+            changes,
+            timestamp,
+            books,
+            assets,
+            parsed_levels,
+            stats,
+            metadata,
+        );
     }
 
     let id = asset_id(&obj)?;
@@ -186,6 +204,7 @@ fn apply_changes(
     assets: Option<&HashSet<String>>,
     parsed_levels: &mut Vec<ParsedBookLevel>,
     stats: &mut WsBookApplyStats,
+    metadata: Option<&TokenCache>,
 ) -> Result<()> {
     // Validate all prices and quantities before mutating any book. Reuse the
     // level buffer and borrow the asset and epoch strings from the tape.
@@ -211,7 +230,12 @@ fn apply_changes(
         match books.apply_ws_change(id, level, timestamp, epoch, seq)? {
             ChangeAction::Apply => stats.price_changes_applied += 1,
             ChangeAction::Ignore => {},
-            ChangeAction::Resubscribe => stats.resync_assets.push(id.to_owned()),
+            ChangeAction::Resubscribe => {
+                if let Some(cache) = metadata {
+                    cache.invalidate(id);
+                }
+                stats.resync_assets.push(id.to_owned());
+            },
         }
     }
     Ok(())

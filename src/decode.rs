@@ -502,11 +502,22 @@ pub fn parse_stream_messages(raw: &str) -> Result<Vec<StreamMessage>> {
 
 /// See `parse_stream_messages`.
 pub fn parse_stream_messages_bytes(bytes: &[u8]) -> Result<Vec<StreamMessage>> {
+    parse_stream_with_ticks(bytes, |_| {})
+}
+
+// Observe tick changes before a malformed batch entry can be skipped.
+pub(crate) fn parse_stream_with_ticks(
+    bytes: &[u8],
+    on_tick: impl Fn(Option<&str>),
+) -> Result<Vec<StreamMessage>> {
     let value: Value = serde_json::from_slice(bytes)?;
 
     match value {
         Value::Object(map) => {
             let event_type = map.get("event_type").and_then(Value::as_str);
+            if event_type == Some("tick_size_change") {
+                on_tick(map.get("asset_id").and_then(Value::as_str));
+            }
             match event_type {
                 None => Ok(vec![]),
                 Some(_) => {
@@ -526,6 +537,9 @@ pub fn parse_stream_messages_bytes(bytes: &[u8]) -> Result<Vec<StreamMessage>> {
                 };
 
                 let event_type = map.get("event_type").and_then(Value::as_str)?;
+                if event_type == "tick_size_change" {
+                    on_tick(map.get("asset_id").and_then(Value::as_str));
+                }
                 // Skip unknown event types early (forward compatibility).
                 match event_type {
                     "book" | "price_change" | "tick_size_change" | "last_trade_price"
