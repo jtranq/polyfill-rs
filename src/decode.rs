@@ -343,6 +343,7 @@ impl Decoder<OrderBook> for RawOrderBookResponse {
             sequence: 0, // TODO: Get from response if available
             last_delta_sequence: 0,
             last_snapshot_timestamp_ms: 0,
+            ws_cursor: BookCursor::default(),
         })
     }
 }

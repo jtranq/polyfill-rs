@@ -378,6 +378,8 @@ impl MockMarketData {
             bids: vec![OrderSummary { price: bid, size }],
             asks: vec![OrderSummary { price: ask, size }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
     }
 }

@@ -140,6 +140,8 @@ fn build_book_update_for(asset_id: &str, levels_per_side: usize) -> BookUpdate {
         bids,
         asks,
         hash: None,
+        epoch: None,
+        seq: None,
     }
 }
 

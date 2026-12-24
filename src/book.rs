@@ -10,9 +10,31 @@ use std::collections::HashMap;
 use std::sync::Arc; // For shared access across multiple tasks
 use tracing::{debug, trace, warn}; // Logging for debugging and monitoring
 
+// WebSocket sizes have six decimal places. Keep the public four-place Qty
+// contract at the FastOrderDelta / FastBookLevel boundary.
+pub(crate) type Micros = i64;
+const MICROS_PER_QTY: Micros = 1_000_000 / SCALE_FACTOR;
+
+fn size_micros(size: Decimal) -> Result<Micros> {
+    let mut scaled = size;
+    scaled.rescale(6);
+    if scaled.scale() != 6 || scaled != size || size < Decimal::ZERO {
+        return Err(PolyfillError::validation("Invalid book size"));
+    }
+    Micros::try_from(scaled.mantissa()).map_err(|_| PolyfillError::validation("Book size overflow"))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SnapshotHeader<'a> {
+    pub timestamp: u64,
+    pub hash: Option<&'a str>,
+    pub epoch: Option<&'a str>,
+    pub seq: Option<u64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StoredLevel {
-    qty: Qty,
+    qty: Micros,
     generation: u64,
 }
 
@@ -20,7 +42,7 @@ struct StoredLevel {
 pub(crate) struct ParsedBookLevel {
     pub side: Side,
     pub price_ticks: Price,
-    pub size_units: Qty,
+    pub size_units: Micros,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,7 +131,7 @@ impl BookSide {
         self.levels.iter().map(|(price, level)| (*price, level))
     }
 
-    fn sum_range(&self, min_price: Price, max_price: Price) -> Qty {
+    fn sum_range(&self, min_price: Price, max_price: Price) -> i128 {
         let mut total = 0;
         for (price, level) in &self.levels {
             match self.kind {
@@ -131,7 +153,7 @@ impl BookSide {
                 },
             }
 
-            total += level.qty;
+            total += i128::from(level.qty);
         }
         total
     }
@@ -175,6 +197,9 @@ pub struct OrderBook {
     /// Used for WebSocket `book` snapshots and serde `BookUpdate` snapshots.
     pub last_snapshot_timestamp_ms: u64,
 
+    /// WebSocket sequence for this outcome, independent of legacy deltas.
+    pub ws_cursor: BookCursor,
+
     /// Last update timestamp - when we last got new data for this book
     pub timestamp: chrono::DateTime<Utc>,
 
@@ -201,10 +226,7 @@ pub struct OrderBook {
     /// Snapshot generation used to retain book levels without rescanning input payloads.
     snapshot_generation: u64,
 
-    /// Last accepted full-book snapshot hash fingerprint, when the feed provides one.
-    ///
-    /// This is used as a tie-breaker for same-millisecond snapshots. If the timestamp is equal
-    /// but the hash fingerprint differs, the snapshot can still represent a newer book state.
+    /// Duplicate detection for legacy snapshots without sequencing fields.
     last_snapshot_hash_fingerprint: Option<u64>,
 
     /// Minimum tick size for this market in ticks (like 10 for $0.001 increments)
@@ -236,6 +258,7 @@ impl OrderBook {
             sequence: 0, // Compatibility alias for last_delta_sequence
             last_delta_sequence: 0,
             last_snapshot_timestamp_ms: 0,
+            ws_cursor: BookCursor::default(),
             timestamp: Utc::now(),
             bids: BookSide::new(BookSideKind::Bid, max_depth), // Empty to start
             asks: BookSide::new(BookSideKind::Ask, max_depth), // Empty to start
@@ -253,6 +276,7 @@ impl OrderBook {
         self.sequence = 0;
         self.last_delta_sequence = 0;
         self.last_snapshot_timestamp_ms = 0;
+        self.ws_cursor = BookCursor::default();
         self.last_snapshot_hash_fingerprint = None;
         self.snapshot_generation = 0;
         self.timestamp = chrono::DateTime::UNIX_EPOCH;
@@ -288,7 +312,7 @@ impl OrderBook {
             // This conversion only happens at the API boundary
             BookLevel {
                 price: price_to_decimal(price_ticks),
-                size: qty_to_decimal(level.qty),
+                size: Decimal::new(level.qty, 6),
             }
         })
     }
@@ -307,25 +331,25 @@ impl OrderBook {
             // This conversion only happens at the API boundary
             BookLevel {
                 price: price_to_decimal(price_ticks),
-                size: qty_to_decimal(level.qty),
+                size: Decimal::new(level.qty, 6),
             }
         })
     }
 
     /// Get the current best bid in fast internal format
-    /// Use this for internal calculations to avoid conversion overhead
+    /// Sizes truncate to the legacy four-place `Qty` scale. Use the Decimal view for full precision.
     pub fn best_bid_fast(&self) -> Option<FastBookLevel> {
         self.bids
             .best()
-            .map(|(price, level)| FastBookLevel::new(price, level.qty))
+            .map(|(price, level)| FastBookLevel::new(price, level.qty / MICROS_PER_QTY))
     }
 
     /// Get the current best ask in fast internal format
-    /// Use this for internal calculations to avoid conversion overhead
+    /// Sizes truncate to the legacy four-place `Qty` scale. Use the Decimal view for full precision.
     pub fn best_ask_fast(&self) -> Option<FastBookLevel> {
         self.asks
             .best()
-            .map(|(price, level)| FastBookLevel::new(price, level.qty))
+            .map(|(price, level)| FastBookLevel::new(price, level.qty / MICROS_PER_QTY))
     }
 
     /// Get the current spread (difference between best ask and best bid)
@@ -406,7 +430,7 @@ impl OrderBook {
             .iter_top(depth)
             .map(|(price_ticks, level)| BookLevel {
                 price: price_to_decimal(price_ticks),
-                size: qty_to_decimal(level.qty),
+                size: Decimal::new(level.qty, 6),
             })
             .collect()
     }
@@ -422,28 +446,28 @@ impl OrderBook {
             .iter_top(depth)
             .map(|(price_ticks, level)| BookLevel {
                 price: price_to_decimal(price_ticks),
-                size: qty_to_decimal(level.qty),
+                size: Decimal::new(level.qty, 6),
             })
             .collect()
     }
 
     /// Get bids in fast internal format, capped at `max_depth`.
-    /// Use this for internal calculations to avoid conversion overhead
+    /// Sizes truncate to four places. Use `bids` for full precision.
     pub fn bids_fast(&self, depth: Option<usize>) -> Vec<FastBookLevel> {
         let depth = depth.unwrap_or(self.max_depth).min(self.max_depth);
         self.bids
             .iter_top(depth)
-            .map(|(price, level)| FastBookLevel::new(price, level.qty))
+            .map(|(price, level)| FastBookLevel::new(price, level.qty / MICROS_PER_QTY))
             .collect()
     }
 
     /// Get asks in fast internal format, capped at `max_depth`.
-    /// Use this for internal calculations to avoid conversion overhead
+    /// Sizes truncate to four places. Use `asks` for full precision.
     pub fn asks_fast(&self, depth: Option<usize>) -> Vec<FastBookLevel> {
         let depth = depth.unwrap_or(self.max_depth).min(self.max_depth);
         self.asks
             .iter_top(depth)
-            .map(|(price, level)| FastBookLevel::new(price, level.qty))
+            .map(|(price, level)| FastBookLevel::new(price, level.qty / MICROS_PER_QTY))
             .collect()
     }
 
@@ -458,6 +482,7 @@ impl OrderBook {
             sequence: self.last_delta_sequence,
             last_delta_sequence: self.last_delta_sequence,
             last_snapshot_timestamp_ms: self.last_snapshot_timestamp_ms,
+            ws_cursor: self.ws_cursor.clone(),
         }
     }
 
@@ -522,16 +547,15 @@ impl OrderBook {
             }
         }
 
-        // Update our tracking info
+        let size = delta
+            .size
+            .checked_mul(MICROS_PER_QTY)
+            .ok_or_else(|| PolyfillError::validation("Book size overflow"))?;
         self.last_delta_sequence = delta.sequence;
         self.sequence = delta.sequence;
         self.timestamp = delta.timestamp;
 
-        // Apply the actual change to the appropriate side (FAST VERSION)
-        match delta.side {
-            Side::BUY => self.apply_bid_delta_fast(delta.price, delta.size),
-            Side::SELL => self.apply_ask_delta_fast(delta.price, delta.size),
-        }
+        self.set_level(delta.side, delta.price, size);
 
         debug!(
             "Applied fast delta: {} {} @ {} ticks (seq: {})",
@@ -544,62 +568,57 @@ impl OrderBook {
         Ok(())
     }
 
-    /// Return whether a WebSocket `book` snapshot should be applied.
-    pub(crate) fn should_apply_ws_book_update(
-        &self,
-        asset_id: &str,
-        timestamp: u64,
-        hash: Option<&str>,
-    ) -> Result<bool> {
-        if asset_id != self.token_id {
-            return Err(PolyfillError::validation("Token ID mismatch"));
-        }
-
-        Ok(self.should_apply_snapshot(timestamp, hash))
-    }
-
-    /// Atomically apply a WebSocket `book` snapshot.
-    ///
-    /// The caller should parse levels into `ParsedBookLevel`s before calling this method. This
-    /// method validates tick alignment before mutating sequence/generation or book levels, so a
-    /// malformed snapshot leaves the existing book unchanged.
-    pub(crate) fn apply_ws_book_snapshot_fast(
-        &mut self,
-        asset_id: &str,
-        timestamp: u64,
-        hash: Option<&str>,
-        levels: &[ParsedBookLevel],
-    ) -> Result<bool> {
-        if !self.should_apply_ws_book_update(asset_id, timestamp, hash)? {
+    pub(crate) fn should_apply_snapshot(&self, header: SnapshotHeader<'_>) -> Result<bool> {
+        if !self.ws_cursor.accepts_snapshot(header.epoch, header.seq)? {
             return Ok(false);
         }
+        // Only compare timestamps between two legacy snapshots. A subscription
+        // snapshot without a sequence starts a fresh position.
+        if header.seq.is_some() || self.ws_cursor != BookCursor::Unsequenced {
+            return Ok(true);
+        }
+        if header.timestamp != self.last_snapshot_timestamp_ms {
+            return Ok(header.timestamp > self.last_snapshot_timestamp_ms);
+        }
+        Ok(header.hash.is_some_and(|hash| {
+            hash.is_empty()
+                || self.last_snapshot_hash_fingerprint != Some(snapshot_hash_fingerprint(hash))
+        }))
+    }
 
-        self.apply_validated_snapshot(timestamp, hash, levels)?;
+    pub(crate) fn apply_ws_book_snapshot_fast(
+        &mut self,
+        header: SnapshotHeader<'_>,
+        levels: &[ParsedBookLevel],
+    ) -> Result<bool> {
+        // Recheck under the write lock after parsing the levels.
+        if !self.should_apply_snapshot(header)? {
+            return Ok(false);
+        }
+        for &level in levels {
+            self.validate_level(level)?;
+        }
 
+        self.begin_snapshot(header)?;
+        for &level in levels {
+            self.set_level(level.side, level.price_ticks, level.size_units);
+        }
+        self.finish_snapshot();
         Ok(true)
     }
 
-    /// Apply a WebSocket `book` update for this token.
-    ///
-    /// The official Polymarket CLOB WebSocket `book` event is a full snapshot.
-    /// Unlike `apply_delta_fast`, this method can apply many levels that share
-    /// the same message timestamp.
-    ///
-    /// Notes:
-    /// - This replaces the snapshot for both sides.
-    /// - Levels omitted from the message are removed.
-    /// - Insertions of *new* price levels may allocate or shift vector entries.
+    /// Apply a full WebSocket snapshot for this outcome.
     pub fn apply_book_update(&mut self, update: &BookUpdate) -> Result<()> {
         if update.asset_id != self.token_id {
             return Err(PolyfillError::validation("Token ID mismatch"));
         }
-
-        // Use the exchange-provided timestamp as the primary snapshot marker. The WS `book`
-        // message does not expose a monotonic server sequence/version, so same-millisecond
-        // snapshots with different hashes are ordered by websocket arrival order. The hash
-        // distinguishes duplicate vs distinct state; it is not a logical ordering key.
-        // Snapshot timestamps are intentionally separate from legacy delta sequence numbers.
-        if !self.should_apply_snapshot(update.timestamp, update.hash.as_deref()) {
+        let header = SnapshotHeader {
+            timestamp: update.timestamp,
+            hash: update.hash.as_deref(),
+            epoch: update.epoch.as_deref(),
+            seq: update.seq,
+        };
+        if !self.should_apply_snapshot(header)? {
             return Ok(());
         }
 
@@ -607,19 +626,15 @@ impl OrderBook {
         // behind a partial generation or an advanced sequence number.
         for level in &update.bids {
             let parsed = self.parse_snapshot_summary(Side::BUY, level)?;
-            self.validate_snapshot_level(parsed)?;
+            self.validate_level(parsed)?;
         }
 
         for level in &update.asks {
             let parsed = self.parse_snapshot_summary(Side::SELL, level)?;
-            self.validate_snapshot_level(parsed)?;
+            self.validate_level(parsed)?;
         }
 
-        self.last_snapshot_timestamp_ms = update.timestamp;
-        self.last_snapshot_hash_fingerprint = update.hash.as_deref().map(snapshot_hash_fingerprint);
-        self.timestamp = chrono::DateTime::<Utc>::from_timestamp_millis(update.timestamp as i64)
-            .unwrap_or_else(Utc::now);
-        self.begin_snapshot();
+        self.begin_snapshot(header)?;
 
         // Re-parse after validation to preserve the existing no-allocation behavior for
         // `BookUpdate` snapshots. Decimal conversion is deterministic, so these conversions cannot
@@ -628,116 +643,81 @@ impl OrderBook {
             let parsed = self
                 .parse_snapshot_summary(Side::BUY, level)
                 .expect("book update bid level was validated before mutation");
-            self.apply_snapshot_level(parsed.side, parsed.price_ticks, parsed.size_units);
+            self.set_level(parsed.side, parsed.price_ticks, parsed.size_units);
         }
 
         for level in &update.asks {
             let parsed = self
                 .parse_snapshot_summary(Side::SELL, level)
                 .expect("book update ask level was validated before mutation");
-            self.apply_snapshot_level(parsed.side, parsed.price_ticks, parsed.size_units);
+            self.set_level(parsed.side, parsed.price_ticks, parsed.size_units);
         }
 
         self.finish_snapshot();
         Ok(())
     }
 
-    /// Apply a bid-side delta (someone wants to buy) - LEGACY VERSION
-    /// If size is 0, it means "remove this price level entirely"
-    /// Otherwise, set the total size at this price level
-    ///
-    /// This converts to fixed-point and calls the fast version
-    #[allow(dead_code)]
-    fn apply_bid_delta(&mut self, price: Decimal, size: Decimal) {
-        // Convert to fixed-point (this should be rare since we use fast path)
-        let price_ticks = decimal_to_price_lossy(price).unwrap_or(0);
-        let size_units = decimal_to_qty(size).unwrap_or(0);
-        self.apply_bid_delta_fast(price_ticks, size_units);
-    }
-
-    /// Apply an ask-side delta (someone wants to sell) - LEGACY VERSION
-    /// Same logic as bids - size of 0 means remove the price level
-    ///
-    /// This converts to fixed-point and calls the fast version
-    #[allow(dead_code)]
-    fn apply_ask_delta(&mut self, price: Decimal, size: Decimal) {
-        // Convert to fixed-point (this should be rare since we use fast path)
-        let price_ticks = decimal_to_price_lossy(price).unwrap_or(0);
-        let size_units = decimal_to_qty(size).unwrap_or(0);
-        self.apply_ask_delta_fast(price_ticks, size_units);
-    }
-
-    /// Apply a bid-side delta (someone wants to buy) - FAST VERSION
-    ///
-    /// This is the high-performance version that works directly with fixed-point.
-    /// Much faster than the Decimal version - pure integer operations.
-    fn apply_bid_delta_fast(&mut self, price_ticks: Price, size_units: Qty) {
-        // BEFORE (slow, ~100ns + allocation):
-        // if size.is_zero() {
-        //     self.bids.remove(&price);
-        // } else {
-        //     self.bids.insert(price, size);
-        // }
-
-        // AFTER (fast, ~5ns, no allocation):
-        self.bids.upsert(
-            price_ticks,
-            StoredLevel {
-                qty: size_units,
-                generation: self.snapshot_generation,
-            },
-        );
-    }
-
-    /// Apply an ask-side delta (someone wants to sell) - FAST VERSION
-    ///
-    /// This is the high-performance version that works directly with fixed-point.
-    /// Much faster than the Decimal version - pure integer operations.
-    fn apply_ask_delta_fast(&mut self, price_ticks: Price, size_units: Qty) {
-        // BEFORE (slow, ~100ns + allocation):
-        // if size.is_zero() {
-        //     self.asks.remove(&price);
-        // } else {
-        //     self.asks.insert(price, size);
-        // }
-
-        // AFTER (fast, ~5ns, no allocation):
-        self.asks.upsert(
-            price_ticks,
-            StoredLevel {
-                qty: size_units,
-                generation: self.snapshot_generation,
-            },
-        );
-    }
-
-    #[inline]
-    fn begin_snapshot(&mut self) {
+    fn begin_snapshot(&mut self, header: SnapshotHeader<'_>) -> Result<()> {
+        self.ws_cursor.on_snapshot(header.epoch, header.seq)?;
+        self.last_snapshot_timestamp_ms = header.timestamp;
+        self.last_snapshot_hash_fingerprint = header
+            .hash
+            .filter(|h| !h.is_empty())
+            .map(snapshot_hash_fingerprint);
+        self.timestamp = chrono::DateTime::from_timestamp_millis(header.timestamp as i64)
+            .unwrap_or_else(Utc::now);
         self.snapshot_generation = self.snapshot_generation.wrapping_add(1);
+        Ok(())
     }
 
-    #[inline]
-    fn should_apply_snapshot(&self, timestamp: u64, hash: Option<&str>) -> bool {
-        // Without a server sequence/version, equal-timestamp distinct hashes can only be ordered
-        // by arrival. Older timestamps are always stale; exact same timestamp/hash is duplicate.
-        if timestamp > self.last_snapshot_timestamp_ms {
-            return true;
+    /// Apply one entry from a `price_change` message. On `Resubscribe`, request a
+    /// fresh snapshot for this asset before processing any more changes.
+    pub fn apply_price_change(
+        &mut self,
+        change: &PriceChangeEntry,
+        timestamp: u64,
+    ) -> Result<ChangeAction> {
+        if change.asset_id != self.token_id {
+            return Err(PolyfillError::validation("Token ID mismatch"));
         }
-        if timestamp < self.last_snapshot_timestamp_ms {
-            return false;
-        }
+        let level = ParsedBookLevel {
+            side: change.side,
+            price_ticks: decimal_to_price_exact(change.price).map_err(PolyfillError::validation)?,
+            size_units: size_micros(
+                change
+                    .size
+                    .ok_or_else(|| PolyfillError::validation("Missing size"))?,
+            )?,
+        };
+        self.apply_ws_change(level, timestamp, change.epoch.as_deref(), change.seq)
+    }
 
-        hash.is_some_and(|hash| {
-            self.last_snapshot_hash_fingerprint != Some(snapshot_hash_fingerprint(hash))
-        })
+    pub(crate) fn apply_ws_change(
+        &mut self,
+        level: ParsedBookLevel,
+        timestamp: u64,
+        epoch: Option<&str>,
+        seq: Option<u64>,
+    ) -> Result<ChangeAction> {
+        self.validate_level(level)?;
+        let action = self.ws_cursor.on_change(epoch, seq);
+        match action {
+            ChangeAction::Apply => {
+                self.set_level(level.side, level.price_ticks, level.size_units);
+                self.timestamp = chrono::DateTime::from_timestamp_millis(timestamp as i64)
+                    .unwrap_or_else(Utc::now);
+            },
+            ChangeAction::Resubscribe => self.invalidate(),
+            ChangeAction::Ignore => {},
+        }
+        Ok(action)
     }
 
     #[inline]
     fn parse_snapshot_summary(&self, side: Side, level: &OrderSummary) -> Result<ParsedBookLevel> {
         let price_ticks = decimal_to_price_exact(level.price)
             .map_err(|_| PolyfillError::validation("Invalid price"))?;
-        let size_units =
-            decimal_to_qty(level.size).map_err(|_| PolyfillError::validation("Invalid size"))?;
+        let size_units = size_micros(level.size)?;
 
         Ok(ParsedBookLevel {
             side,
@@ -747,7 +727,7 @@ impl OrderBook {
     }
 
     #[inline]
-    fn validate_snapshot_level(&self, level: ParsedBookLevel) -> Result<()> {
+    fn validate_level(&self, level: ParsedBookLevel) -> Result<()> {
         if let Some(tick_size_ticks) = self.tick_size_ticks {
             if tick_size_ticks > 0 && !level.price_ticks.is_multiple_of(tick_size_ticks) {
                 return Err(PolyfillError::validation("Price not aligned to tick size"));
@@ -757,33 +737,8 @@ impl OrderBook {
         Ok(())
     }
 
-    fn apply_validated_snapshot(
-        &mut self,
-        timestamp: u64,
-        hash: Option<&str>,
-        levels: &[ParsedBookLevel],
-    ) -> Result<()> {
-        for &level in levels {
-            self.validate_snapshot_level(level)?;
-        }
-
-        self.last_snapshot_timestamp_ms = timestamp;
-        self.last_snapshot_hash_fingerprint = hash.map(snapshot_hash_fingerprint);
-        self.timestamp = chrono::DateTime::<Utc>::from_timestamp_millis(timestamp as i64)
-            .unwrap_or_else(Utc::now);
-        self.begin_snapshot();
-
-        for &level in levels {
-            self.apply_snapshot_level(level.side, level.price_ticks, level.size_units);
-        }
-
-        self.finish_snapshot();
-
-        Ok(())
-    }
-
     #[inline]
-    fn apply_snapshot_level(&mut self, side: Side, price_ticks: Price, size_units: Qty) {
+    fn set_level(&mut self, side: Side, price_ticks: Price, size_units: Micros) {
         let generation = self.snapshot_generation;
         let book_side = match side {
             Side::BUY => &mut self.bids,
@@ -808,14 +763,14 @@ impl OrderBook {
 
     /// Calculate market impact using all retained levels.
     pub fn calculate_market_impact(&self, side: Side, size: Decimal) -> Option<MarketImpact> {
-        let size_units = decimal_to_qty(size).ok()?;
+        let size_units = size_micros(size).ok()?;
         let (filled_units, total_notional, best_price_ticks) = match side {
             Side::BUY => fill_market_impact(self.asks.iter_all(), size_units)?,
             Side::SELL => fill_market_impact(self.bids.iter_all(), size_units)?,
         };
 
-        let total_cost = Decimal::from_i128_with_scale(total_notional, 8);
-        let filled_size = qty_to_decimal(filled_units);
+        let total_cost = Decimal::from_i128_with_scale(total_notional, 10);
+        let filled_size = Decimal::new(filled_units, 6);
         let avg_price = total_cost / filled_size;
         let best_price = price_to_decimal(best_price_ticks);
         let impact = if side == Side::BUY {
@@ -856,7 +811,7 @@ impl OrderBook {
                     .get(price_ticks)
                     .map(|level| level.qty)
                     .unwrap_or_default();
-                qty_to_decimal(size_units)
+                Decimal::new(size_units, 6)
             },
             Side::SELL => {
                 // How much we can sell at this price (look at bids)
@@ -865,7 +820,7 @@ impl OrderBook {
                     .get(price_ticks)
                     .map(|level| level.qty)
                     .unwrap_or_default();
-                qty_to_decimal(size_units)
+                Decimal::new(size_units, 6)
             },
         }
     }
@@ -888,12 +843,12 @@ impl OrderBook {
             Err(_) => return Decimal::ZERO, // Invalid price
         };
 
-        let total_size_units: Qty = match side {
+        let total_size_units = match side {
             Side::BUY => self.asks.sum_range(min_price_ticks, max_price_ticks),
             Side::SELL => self.bids.sum_range(min_price_ticks, max_price_ticks),
         };
 
-        qty_to_decimal(total_size_units)
+        Decimal::from_i128_with_scale(total_size_units, 6)
     }
 
     /// Validate that prices are properly ordered
@@ -907,8 +862,8 @@ impl OrderBook {
 
 fn fill_market_impact<'a>(
     levels: impl Iterator<Item = (Price, &'a StoredLevel)>,
-    size_units: Qty,
-) -> Option<(Qty, i128, Price)> {
+    size_units: Micros,
+) -> Option<(Micros, i128, Price)> {
     if size_units <= 0 {
         return None;
     }
@@ -1057,6 +1012,22 @@ impl OrderBookManager {
         f(book)
     }
 
+    /// A market frame can also include the mirror of a subscribed outcome.
+    pub(crate) fn apply_ws_change(
+        &self,
+        asset_id: &str,
+        level: ParsedBookLevel,
+        timestamp: u64,
+        epoch: Option<&str>,
+        seq: Option<u64>,
+    ) -> Result<ChangeAction> {
+        let mut books = self.shard_for(asset_id).books.write();
+        match books.get_mut(asset_id) {
+            Some(book) => book.apply_ws_change(level, timestamp, epoch, seq),
+            None => Ok(ChangeAction::Ignore),
+        }
+    }
+
     /// Update a book with a delta
     /// This is called when we receive real-time updates from the exchange
     pub fn apply_delta(&self, delta: OrderDelta) -> Result<()> {
@@ -1166,10 +1137,18 @@ impl OrderBook {
         let bid_count = self.bids.len();
         let ask_count = self.asks.len();
         // Sum up all bid/ask sizes, converting from fixed-point back to Decimal
-        let total_bid_size_units: i64 = self.bids.iter_all().map(|(_, level)| level.qty).sum();
-        let total_ask_size_units: i64 = self.asks.iter_all().map(|(_, level)| level.qty).sum();
-        let total_bid_size = qty_to_decimal(total_bid_size_units);
-        let total_ask_size = qty_to_decimal(total_ask_size_units);
+        let total_bid_size_units: i128 = self
+            .bids
+            .iter_all()
+            .map(|(_, level)| i128::from(level.qty))
+            .sum();
+        let total_ask_size_units: i128 = self
+            .asks
+            .iter_all()
+            .map(|(_, level)| i128::from(level.qty))
+            .sum();
+        let total_bid_size = Decimal::from_i128_with_scale(total_bid_size_units, 6);
+        let total_ask_size = Decimal::from_i128_with_scale(total_ask_size_units, 6);
 
         BookAnalytics {
             token_id: self.token_id.clone(),
@@ -1201,6 +1180,24 @@ mod tests {
     use rust_decimal_macros::dec;
     use std::str::FromStr;
     use std::time::Duration; // Convenient macro for creating Decimal literals
+
+    impl OrderBook {
+        fn apply_bid_delta(&mut self, price: Decimal, size: Decimal) {
+            self.set_level(
+                Side::BUY,
+                decimal_to_price_exact(price).unwrap(),
+                size_micros(size).unwrap(),
+            );
+        }
+
+        fn apply_ask_delta(&mut self, price: Decimal, size: Decimal) {
+            self.set_level(
+                Side::SELL,
+                decimal_to_price_exact(price).unwrap(),
+                size_micros(size).unwrap(),
+            );
+        }
+    }
 
     #[test]
     fn test_order_book_creation() {
@@ -1386,6 +1383,8 @@ mod tests {
                 },
             ],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1402,6 +1401,8 @@ mod tests {
                 size: dec!(45),
             }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1422,17 +1423,23 @@ mod tests {
             ParsedBookLevel {
                 side: Side::BUY,
                 price_ticks: 5_000,
-                size_units: 100_000,
+                size_units: 10_000_000,
             },
             ParsedBookLevel {
                 side: Side::SELL,
                 price_ticks: 6_000,
-                size_units: 100_000,
+                size_units: 10_000_000,
             },
         ];
 
         assert!(book
-            .apply_ws_book_snapshot_fast("test_token", snapshot_timestamp_ms, None, &levels)
+            .apply_ws_book_snapshot_fast(
+                SnapshotHeader {
+                    timestamp: snapshot_timestamp_ms,
+                    ..Default::default()
+                },
+                &levels
+            )
             .unwrap());
 
         assert_eq!(book.sequence, 0);
@@ -1482,6 +1489,8 @@ mod tests {
                 size: dec!(30),
             }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1515,6 +1524,8 @@ mod tests {
                 size: dec!(20),
             }],
             hash: Some("hash_a".to_string()),
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1531,6 +1542,8 @@ mod tests {
                 size: dec!(40),
             }],
             hash: Some("hash_b".to_string()),
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1552,6 +1565,8 @@ mod tests {
                 size: dec!(60),
             }],
             hash: Some("hash_b".to_string()),
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1577,6 +1592,8 @@ mod tests {
                 size: dec!(20),
             }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1593,6 +1610,8 @@ mod tests {
                 size: dec!(40),
             }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1618,6 +1637,8 @@ mod tests {
                 size: dec!(20),
             }],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1641,6 +1662,8 @@ mod tests {
                     size: dec!(21),
                 }],
                 hash: None,
+                epoch: None,
+                seq: None,
             })
             .unwrap_err();
 
@@ -1693,6 +1716,8 @@ mod tests {
                 },
             ],
             hash: None,
+            epoch: None,
+            seq: None,
         })
         .unwrap();
 
@@ -1963,6 +1988,8 @@ mod tests {
                                 bids,
                                 asks,
                                 hash: None,
+                                epoch: None,
+                                seq: None,
                             })
                             .unwrap();
                         },
@@ -1972,11 +1999,17 @@ mod tests {
                                 .map(|&price| ParsedBookLevel {
                                     side,
                                     price_ticks: decimal_to_price_exact(price).unwrap(),
-                                    size_units: decimal_to_qty(dec!(10)).unwrap(),
+                                    size_units: size_micros(dec!(10)).unwrap(),
                                 })
                                 .collect();
-                            book.apply_ws_book_snapshot_fast("test_token", 100, None, &levels)
-                                .unwrap();
+                            book.apply_ws_book_snapshot_fast(
+                                SnapshotHeader {
+                                    timestamp: 100,
+                                    ..Default::default()
+                                },
+                                &levels,
+                            )
+                            .unwrap();
                         },
                         "deltas" => {
                             for (index, &price) in prices[..3].iter().enumerate() {
@@ -2007,13 +2040,14 @@ mod tests {
 
                     // A new full snapshot still removes levels omitted from that snapshot.
                     book.apply_ws_book_snapshot_fast(
-                        "test_token",
-                        200,
-                        None,
+                        SnapshotHeader {
+                            timestamp: 200,
+                            ..Default::default()
+                        },
                         &[ParsedBookLevel {
                             side,
                             price_ticks: decimal_to_price_exact(prices[3]).unwrap(),
-                            size_units: decimal_to_qty(dec!(10)).unwrap(),
+                            size_units: size_micros(dec!(10)).unwrap(),
                         }],
                     )
                     .unwrap();

@@ -615,6 +615,8 @@ impl PolyfillDemo {
                     size: dec!(50.0),
                 }],
                 hash: None,
+                epoch: None,
+                seq: None,
             }),
             StreamMessage::Trade(TradeMessage {
                 id: "fill1".to_string(),
