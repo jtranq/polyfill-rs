@@ -167,6 +167,10 @@ impl WebSocketStream {
 
     /// Send a message to the WebSocket
     async fn send_message(&mut self, message: Value) -> Result<()> {
+        // A manual unsubscribe must follow any already queued recovery writes.
+        if !self.writes.queue.is_empty() || self.writes.flush {
+            futures::future::poll_fn(|cx| self.poll_writes(cx)).await?;
+        }
         if let Some(connection) = &mut self.connection {
             let text = serde_json::to_string(&message).map_err(|e| {
                 PolyfillError::parse(format!("Failed to serialize message: {}", e), None)
@@ -338,10 +342,12 @@ impl WebSocketStream {
     }
 
     fn poll_writes(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.state == ConnectionState::Connected && self.writes.message.is_none() {
+        if self.state == ConnectionState::Connected && self.writes.queue.is_empty() {
             if let Some(heartbeat) = &mut self.heartbeat {
                 if heartbeat.poll_tick(cx).is_ready() {
-                    self.writes.message = Some(Message::Text("PING".to_owned()));
+                    self.writes
+                        .queue
+                        .push_back(Message::Text("PING".to_owned()));
                     // poll_tick resets its timer without registering the next wakeup.
                     // Arm it again even if the peer sends nothing after this PING.
                     let _ = heartbeat.poll_tick(cx);
@@ -349,11 +355,9 @@ impl WebSocketStream {
             }
         }
         if let Some(connection) = &mut self.connection {
-            let queued = self.writes.message.is_some();
+            let queued = self.writes.queue.len();
             let result = self.writes.poll(connection, cx);
-            if queued && self.writes.message.is_none() {
-                self.stats.messages_sent += 1;
-            }
+            self.stats.messages_sent += (queued - self.writes.queue.len()) as u64;
             match ready!(result) {
                 Ok(()) => {},
                 Err(error) => return Poll::Ready(Err(self.transport_error(error))),
@@ -385,7 +389,7 @@ impl WebSocketStream {
                 Some(Ok(Message::Close(_))) => {
                     self.state = ConnectionState::Closing;
                     self.heartbeat = None;
-                    self.writes.message = None;
+                    self.writes.queue.clear();
                     self.writes.flush = true;
                 },
                 Some(Ok(_)) => {},
@@ -410,7 +414,7 @@ enum ConnectionState {
 /// Retain writes across Pending and cancelled next() futures.
 #[derive(Debug, Default)]
 struct PendingWrites {
-    message: Option<Message>,
+    queue: VecDeque<Message>,
     flush: bool,
 }
 
@@ -423,9 +427,9 @@ impl PendingWrites {
     where
         S: Sink<Message> + Unpin,
     {
-        if self.message.is_some() {
+        while !self.queue.is_empty() {
             ready!(sink.poll_ready_unpin(cx))?;
-            sink.start_send_unpin(self.message.take().expect("pending message"))?;
+            sink.start_send_unpin(self.queue.pop_front().expect("pending message"))?;
             self.flush = true;
         }
         if self.flush {
@@ -436,10 +440,11 @@ impl PendingWrites {
     }
 }
 
-/// WebSocket stream wrapper that applies `book` updates directly into an [`crate::book::OrderBookManager`].
+/// Applies snapshots and price changes directly to an [`crate::book::OrderBookManager`].
 ///
-/// This bypasses `StreamMessage` decoding (serde/DOM parsing) for the `book` hot path by using
-/// [`WsBookUpdateProcessor`]. Non-`book` WS payloads are ignored.
+/// Poll continuously to drive heartbeats and automatic resubscriptions. A gap clears
+/// the affected outcome until a fresh snapshot arrives. Custom transports must
+/// handle [`WsBookApplyStats::resync_assets`] themselves.
 ///
 /// Connection loss clears the subscribed books and ends the stream. A new applier
 /// clears previous snapshots before accepting full `book` snapshots from its new subscription.
@@ -523,21 +528,17 @@ impl<'a> WebSocketBookApplier<'a> {
     /// buffer after processing. Use [`Self::apply_bytes_message`] for the
     /// allocation-sensitive path when the caller owns a reusable mutable buffer.
     pub fn apply_text_message(&mut self, text: String) -> Result<WsBookApplyStats> {
-        if matches!(
-            self.stream.state,
-            ConnectionState::Closing | ConnectionState::Closed
-        ) {
-            self.invalidate_books();
-            return Err(PolyfillError::stream(
-                "Book feed has ended, create a new stream and request fresh snapshots",
-                crate::errors::StreamErrorKind::ConnectionLost,
-            ));
+        self.apply_bytes_message(&mut text.into_bytes())
+    }
+
+    fn request_snapshots(&mut self, assets: &[String]) {
+        for operation in ["unsubscribe", "subscribe"] {
+            let frame = serde_json::json!({"operation": operation, "assets_ids": assets});
+            self.stream
+                .writes
+                .queue
+                .push_back(Message::Text(frame.to_string()));
         }
-        self.reset_subscribed_books();
-        let stats = self.processor.process_text(text, self.books)?;
-        self.stream.stats.messages_received += 1;
-        self.stream.stats.last_message_time = Some(Utc::now());
-        Ok(stats)
     }
 
     /// Apply a single WS payload from a caller-owned mutable byte buffer.
@@ -557,7 +558,24 @@ impl<'a> WebSocketBookApplier<'a> {
             ));
         }
         self.reset_subscribed_books();
-        let stats = self.processor.process_bytes(bytes, self.books)?;
+        let connected = self.stream.state == ConnectionState::Connected;
+        let assets = connected.then_some(&self.stream.market_assets);
+        let stats = match self.processor.process_subscribed(bytes, self.books, assets) {
+            Ok(stats) => stats,
+            Err(error) => {
+                // A malformed frame may have omitted changes for any subscribed outcome.
+                if connected && !self.stream.market_assets.is_empty() {
+                    self.invalidate_books();
+                    self.books_invalidated = false;
+                    let assets: Vec<_> = self.stream.market_assets.iter().cloned().collect();
+                    self.request_snapshots(&assets);
+                }
+                return Err(error);
+            },
+        };
+        if connected && !stats.resync_assets.is_empty() {
+            self.request_snapshots(&stats.resync_assets);
+        }
         self.stream.stats.messages_received += 1;
         self.stream.stats.last_message_time = Some(Utc::now());
         Ok(stats)
@@ -582,7 +600,13 @@ impl<'a> Stream for WebSocketBookApplier<'a> {
             };
             let text = text?;
             match self.apply_text_message(text) {
-                Ok(stats) if stats.book_messages == 0 => continue,
+                Ok(stats)
+                    if stats.book_messages == 0
+                        && stats.price_changes_applied == 0
+                        && stats.resync_assets.is_empty() =>
+                {
+                    continue
+                },
                 Ok(stats) => return Poll::Ready(Some(Ok(stats))),
                 Err(error) => {
                     self.stream.stats.errors += 1;
@@ -934,7 +958,7 @@ mod tests {
         task.enter(|cx, mut stream| {
             assert!(stream.poll_writes(cx).is_ready());
             assert_eq!(
-                stream.writes.message.take(),
+                stream.writes.queue.pop_front(),
                 Some(Message::Text("PING".into()))
             );
         });
@@ -944,7 +968,7 @@ mod tests {
         task.enter(|cx, mut stream| {
             assert!(stream.poll_writes(cx).is_ready());
             assert_eq!(
-                stream.writes.message.take(),
+                stream.writes.queue.pop_front(),
                 Some(Message::Text("PING".into()))
             );
         });
@@ -1001,14 +1025,14 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
         let mut sink = BlockedSink::default();
         let mut writes = PendingWrites {
-            message: Some(Message::Text("PING".into())),
+            queue: VecDeque::from([Message::Text("PING".into())]),
             flush: false,
         };
         assert!(writes.poll(&mut sink, &mut cx).is_pending());
-        assert!(writes.message.is_some());
+        assert_eq!(writes.queue.len(), 1);
         sink.ready = true;
         assert!(writes.poll(&mut sink, &mut cx).is_pending());
-        assert!(writes.message.is_none());
+        assert!(writes.queue.is_empty());
         assert!(writes.flush);
         assert!(writes.poll(&mut sink, &mut cx).is_pending());
         assert_eq!(sink.sent.len(), 1);
@@ -1063,6 +1087,8 @@ mod tests {
             bids: vec![],
             asks: vec![],
             hash: None,
+            epoch: None,
+            seq: None,
         }));
         stream.add_message(StreamMessage::PriceChange(PriceChange {
             market: "0xabc".to_string(),
@@ -1090,6 +1116,8 @@ mod tests {
             bids: vec![],
             asks: vec![],
             hash: None,
+            epoch: None,
+            seq: None,
         });
         assert!(manager.broadcast_message(message).is_ok());
 

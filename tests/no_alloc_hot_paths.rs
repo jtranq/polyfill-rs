@@ -339,6 +339,8 @@ fn no_alloc_apply_book_update_existing_levels() {
             size: Decimal::from_str("50.0").unwrap(),
         }],
         hash: None,
+        epoch: None,
+        seq: None,
     };
 
     // Warm up allocator-counter TLS access before measuring (defensive).
@@ -390,6 +392,8 @@ fn no_alloc_book_manager_apply_book_update_existing_levels() {
             size: Decimal::from_str("50.0").unwrap(),
         }],
         hash: None,
+        epoch: None,
+        seq: None,
     };
 
     // Warm up allocator-counter TLS access before measuring (defensive).
@@ -616,5 +620,25 @@ fn no_alloc_websocket_book_applier_apply_bytes_message_existing_levels() {
 
     let guard = NoHeapTrafficGuard::new();
     applier.apply_bytes_message(msg.as_mut_slice()).unwrap();
+    guard.assert_no_heap_traffic();
+}
+
+#[test]
+fn no_alloc_sequenced_book_and_price_changes() {
+    let books = OrderBookManager::new(10);
+    books.get_or_create_book("yes").unwrap();
+    let mut processor = WsBookUpdateProcessor::new(4096);
+    let mut snapshot = br#"{"event_type":"book","timestamp":"10","asset_id":"yes","epoch":"a","seq":2,"hash":"","bids":[{"price":"0.5","size":"1.123456"}],"asks":[]}"#.to_vec();
+    let mut change = br#"{"event_type":"price_change","timestamp":"10","price_changes":[{"asset_id":"yes","side":"BUY","price":"0.5","size":"1.000001","epoch":"a","seq":3}]}"#.to_vec();
+    let mut warmup = snapshot.clone();
+    processor.process_bytes(&mut warmup, &books).unwrap();
+    let guard = NoHeapTrafficGuard::new();
+    let stats = processor.process_bytes(&mut snapshot, &books).unwrap();
+    assert_eq!(stats.book_levels_applied, 1);
+    guard.assert_no_heap_traffic();
+
+    let guard = NoHeapTrafficGuard::new();
+    let stats = processor.process_bytes(&mut change, &books).unwrap();
+    assert_eq!(stats.price_changes_applied, 1);
     guard.assert_no_heap_traffic();
 }

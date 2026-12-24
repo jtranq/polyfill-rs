@@ -1,6 +1,6 @@
 //! Zero-allocation-ish WebSocket hot-path processing.
 //!
-//! This module is focused on the "decode + apply" path for WS `book` events:
+//! This module is focused on the "decode + apply" path for WS `book` and `price_change` events:
 //! after warmup, existing-level happy-path processing should not perform heap
 //! allocation, reallocation, or deallocation.
 //!
@@ -8,19 +8,24 @@
 //! may still allocate when producing `Message::Text(String)`. This module aims to
 //! make the *processing* layer allocation-free so we can enforce it with tests.
 
-use crate::book::{OrderBookManager, ParsedBookLevel};
+use crate::book::{Micros, OrderBookManager, ParsedBookLevel, SnapshotHeader};
 use crate::errors::{PolyfillError, Result};
-use crate::types::{Price, Qty, Side, MAX_PRICE_TICKS, MAX_QTY, MIN_PRICE_TICKS, SCALE_FACTOR};
-use simd_json::prelude::*;
+use crate::types::{ChangeAction, Price, Side, MAX_PRICE_TICKS, MIN_PRICE_TICKS};
+use simd_json::prelude::{ValueAsScalar, ValueIntoString};
+use std::collections::HashSet;
 
 /// Summary of what happened while processing a WS payload.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct WsBookApplyStats {
     pub book_messages: usize,
     pub book_levels_applied: usize,
+    /// Individual level changes applied in this payload.
+    pub price_changes_applied: usize,
+    /// Outcomes that lost continuity. Custom transports must request fresh snapshots.
+    pub resync_assets: Vec<String>,
 }
 
-/// In-place WS `book` message processor built on `simd-json`'s tape API.
+/// In-place WS market message processor built on `simd-json`'s tape API.
 ///
 /// This avoids building a DOM (which allocates for arrays/objects) by decoding into a
 /// reusable tape, then traversing it to extract the fields needed for order book updates.
@@ -44,10 +49,21 @@ impl WsBookUpdateProcessor {
     }
 
     /// Process a WS payload in-place (bytes will be mutated by the JSON parser).
+    /// Request fresh snapshots for `resync_assets`. If parsing fails, the payload
+    /// may contain changes for any subscribed book. Rebuild them before continuing.
     pub fn process_bytes(
         &mut self,
         bytes: &mut [u8],
         books: &OrderBookManager,
+    ) -> Result<WsBookApplyStats> {
+        self.process_subscribed(bytes, books, None)
+    }
+
+    pub(crate) fn process_subscribed(
+        &mut self,
+        bytes: &mut [u8],
+        books: &OrderBookManager,
+        assets: Option<&HashSet<String>>,
     ) -> Result<WsBookApplyStats> {
         let mut tape = self
             .tape
@@ -58,7 +74,7 @@ impl WsBookUpdateProcessor {
         let result = match simd_json::fill_tape(bytes, &mut self.buffers, &mut tape) {
             Ok(()) => {
                 let root = tape.as_value();
-                process_root_value(root, books, &mut self.parsed_levels)
+                process_root_value(root, books, assets, &mut self.parsed_levels)
             },
             Err(e) => Err(PolyfillError::parse(
                 "Failed to parse WebSocket JSON",
@@ -82,151 +98,174 @@ impl WsBookUpdateProcessor {
     }
 }
 
-fn process_root_value<'tape, 'input>(
-    value: simd_json::tape::Value<'tape, 'input>,
+fn process_root_value(
+    value: simd_json::tape::Value<'_, '_>,
     books: &OrderBookManager,
+    assets: Option<&HashSet<String>>,
     parsed_levels: &mut Vec<ParsedBookLevel>,
 ) -> Result<WsBookApplyStats> {
+    let mut stats = WsBookApplyStats::default();
     if let Some(obj) = value.as_object() {
-        return process_stream_object(obj, books, parsed_levels);
-    }
-
-    let Some(arr) = value.as_array() else {
-        return Ok(WsBookApplyStats::default());
-    };
-
-    let mut total = WsBookApplyStats::default();
-    for elem in arr.iter() {
-        let Some(obj) = elem.as_object() else {
-            continue;
-        };
-        let stats = process_stream_object(obj, books, parsed_levels)?;
-        total.book_messages += stats.book_messages;
-        total.book_levels_applied += stats.book_levels_applied;
-    }
-
-    Ok(total)
-}
-
-fn process_stream_object<'tape, 'input>(
-    obj: simd_json::tape::Object<'tape, 'input>,
-    books: &OrderBookManager,
-    parsed_levels: &mut Vec<ParsedBookLevel>,
-) -> Result<WsBookApplyStats> {
-    let Some(event_type) = obj.get("event_type").and_then(|v| v.into_string()) else {
-        return Ok(WsBookApplyStats::default());
-    };
-
-    if event_type != "book" {
-        return Ok(WsBookApplyStats::default());
-    }
-
-    let asset_id = obj
-        .get("asset_id")
-        .and_then(|v| v.into_string())
-        .ok_or_else(|| PolyfillError::parse("Missing asset_id", None))?;
-
-    let timestamp_value = obj
-        .get("timestamp")
-        .ok_or_else(|| PolyfillError::parse("Missing timestamp", None))?;
-    let timestamp = parse_u64(timestamp_value)
-        .ok_or_else(|| PolyfillError::parse("Invalid timestamp", None))?;
-    let hash = obj.get("hash").and_then(|v| v.into_string());
-
-    let bids = obj
-        .get("bids")
-        .ok_or_else(|| PolyfillError::parse("Missing bids", None))?
-        .as_array()
-        .ok_or_else(|| PolyfillError::parse("Invalid bids", None))?;
-    let asks = obj
-        .get("asks")
-        .ok_or_else(|| PolyfillError::parse("Missing asks", None))?
-        .as_array()
-        .ok_or_else(|| PolyfillError::parse("Invalid asks", None))?;
-
-    parsed_levels.clear();
-
-    let should_parse = books.with_book_mut(asset_id, |book| {
-        book.should_apply_ws_book_update(asset_id, timestamp, hash)
-    })?;
-    if !should_parse {
-        return Ok(WsBookApplyStats {
-            book_messages: 1,
-            book_levels_applied: 0,
-        });
-    }
-
-    let parsed_count = match (|| {
-        collect_levels(Side::BUY, bids, parsed_levels)?;
-        collect_levels(Side::SELL, asks, parsed_levels)?;
-        Ok(parsed_levels.len())
-    })() {
-        Ok(parsed_count) => parsed_count,
-        Err(error) => {
-            parsed_levels.clear();
-            return Err(error);
-        },
-    };
-
-    let result = books.with_book_mut(asset_id, |book| {
-        if book.apply_ws_book_snapshot_fast(asset_id, timestamp, hash, parsed_levels)? {
-            Ok(parsed_count)
-        } else {
-            Ok(0)
+        process_stream_object(obj, books, assets, parsed_levels, &mut stats)?;
+    } else if let Some(arr) = value.as_array() {
+        for elem in arr.iter() {
+            if let Some(obj) = elem.as_object() {
+                process_stream_object(obj, books, assets, parsed_levels, &mut stats)?;
+            }
         }
-    });
-    parsed_levels.clear();
-    let levels_applied = result?;
-
-    Ok(WsBookApplyStats {
-        book_messages: 1,
-        book_levels_applied: levels_applied,
-    })
+    }
+    Ok(stats)
 }
 
-fn parse_u64<'tape, 'input>(value: simd_json::tape::Value<'tape, 'input>) -> Option<u64> {
+fn process_stream_object(
+    obj: simd_json::tape::Object<'_, '_>,
+    books: &OrderBookManager,
+    assets: Option<&HashSet<String>>,
+    parsed_levels: &mut Vec<ParsedBookLevel>,
+    stats: &mut WsBookApplyStats,
+) -> Result<()> {
+    let Some(event @ ("book" | "price_change")) =
+        obj.get("event_type").and_then(|v| v.into_string())
+    else {
+        return Ok(());
+    };
+    let timestamp = obj
+        .get("timestamp")
+        .and_then(parse_u64)
+        .ok_or_else(|| PolyfillError::parse("Missing or invalid timestamp", None))?;
+    parsed_levels.clear();
+    if event == "price_change" {
+        let changes = obj
+            .get("price_changes")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| PolyfillError::parse("Missing or invalid price_changes", None))?;
+        return apply_changes(changes, timestamp, books, assets, parsed_levels, stats);
+    }
+
+    let id = asset_id(&obj)?;
+    if assets.is_some_and(|set| !set.contains(id)) {
+        return Ok(());
+    }
+    let (epoch, seq) = sequence(&obj)?;
+    let header = SnapshotHeader {
+        timestamp,
+        hash: obj.get("hash").and_then(|v| v.into_string()),
+        epoch,
+        seq,
+    };
+    stats.book_messages += 1;
+    if !books.with_book_mut(id, |book| book.should_apply_snapshot(header))? {
+        return Ok(());
+    }
+
+    for (key, side) in [("bids", Side::BUY), ("asks", Side::SELL)] {
+        let levels = obj
+            .get(key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| PolyfillError::parse(format!("Missing or invalid {key}"), None))?;
+        for level in levels.iter() {
+            let level = level
+                .as_object()
+                .ok_or_else(|| PolyfillError::parse("Invalid level", None))?;
+            parsed_levels.push(parse_level(side, &level)?);
+        }
+    }
+    if books.with_book_mut(id, |book| {
+        book.apply_ws_book_snapshot_fast(header, parsed_levels)
+    })? {
+        stats.book_levels_applied += parsed_levels.len();
+        stats.resync_assets.retain(|asset| asset != id);
+    }
+    Ok(())
+}
+
+fn apply_changes(
+    changes: simd_json::tape::Array<'_, '_>,
+    timestamp: u64,
+    books: &OrderBookManager,
+    assets: Option<&HashSet<String>>,
+    parsed_levels: &mut Vec<ParsedBookLevel>,
+    stats: &mut WsBookApplyStats,
+) -> Result<()> {
+    // Validate all prices and quantities before mutating any book. Reuse the
+    // level buffer and borrow the asset and epoch strings from the tape.
+    for entry in changes.iter() {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| PolyfillError::parse("Invalid change", None))?;
+        asset_id(&entry)?;
+        let side = match entry.get("side").and_then(|v| v.into_string()) {
+            Some("BUY") => Side::BUY,
+            Some("SELL") => Side::SELL,
+            _ => return Err(PolyfillError::parse("Invalid side", None)),
+        };
+        parsed_levels.push(parse_level(side, &entry)?);
+    }
+    for (entry, &level) in changes.iter().zip(parsed_levels.as_slice()) {
+        let entry = entry.as_object().expect("validated change");
+        let id = asset_id(&entry)?;
+        if assets.is_some_and(|set| !set.contains(id)) {
+            continue;
+        }
+        let (epoch, seq) = sequence(&entry)?;
+        match books.apply_ws_change(id, level, timestamp, epoch, seq)? {
+            ChangeAction::Apply => stats.price_changes_applied += 1,
+            ChangeAction::Ignore => {},
+            ChangeAction::Resubscribe => stats.resync_assets.push(id.to_owned()),
+        }
+    }
+    Ok(())
+}
+
+fn asset_id<'a>(obj: &simd_json::tape::Object<'_, 'a>) -> Result<&'a str> {
+    obj.get("asset_id")
+        .and_then(|v| v.into_string())
+        .ok_or_else(|| PolyfillError::parse("Missing asset_id", None))
+}
+
+fn sequence<'a>(obj: &simd_json::tape::Object<'_, 'a>) -> Result<(Option<&'a str>, Option<u64>)> {
+    let epoch = match obj.get("epoch") {
+        Some(value) if value.as_null().is_none() => Some(
+            value
+                .into_string()
+                .ok_or_else(|| PolyfillError::parse("Invalid epoch", None))?,
+        ),
+        _ => None,
+    };
+    let seq = match obj.get("seq") {
+        Some(value) if value.as_null().is_none() => {
+            Some(parse_u64(value).ok_or_else(|| PolyfillError::parse("Invalid seq", None))?)
+        },
+        _ => None,
+    };
+    Ok((epoch, seq))
+}
+
+fn parse_u64(value: simd_json::tape::Value<'_, '_>) -> Option<u64> {
     value
         .as_u64()
-        .or_else(|| value.into_string().and_then(|s| s.parse::<u64>().ok()))
+        .or_else(|| value.into_string().and_then(|s| s.parse().ok()))
 }
 
-fn collect_levels<'tape, 'input>(
-    side: Side,
-    levels: simd_json::tape::Array<'tape, 'input>,
-    parsed_levels: &mut Vec<ParsedBookLevel>,
-) -> Result<usize> {
-    let mut applied = 0usize;
-    for level in levels.iter() {
-        let Some(obj) = level.as_object() else {
-            continue;
-        };
-
-        let price_str = obj
-            .get("price")
-            .and_then(|v| v.into_string())
-            .ok_or_else(|| PolyfillError::parse("Missing price", None))?;
-        let size_str = obj
-            .get("size")
-            .and_then(|v| v.into_string())
-            .ok_or_else(|| PolyfillError::parse("Missing size", None))?;
-
-        let price_ticks = parse_price_ticks_4dp(price_str)?;
-        let size_units = parse_qty_scaled_4dp(size_str)?;
-
-        parsed_levels.push(ParsedBookLevel {
-            side,
-            price_ticks,
-            size_units,
-        });
-        applied += 1;
-    }
-
-    Ok(applied)
+fn parse_level(side: Side, obj: &simd_json::tape::Object<'_, '_>) -> Result<ParsedBookLevel> {
+    let price = obj
+        .get("price")
+        .and_then(|v| v.into_string())
+        .ok_or_else(|| PolyfillError::parse("Missing price", None))?;
+    let size = obj
+        .get("size")
+        .and_then(|v| v.into_string())
+        .ok_or_else(|| PolyfillError::parse("Missing size", None))?;
+    Ok(ParsedBookLevel {
+        side,
+        price_ticks: parse_price_ticks_4dp(price)?,
+        size_units: parse_qty_micros(size)?,
+    })
 }
 
 #[inline]
 fn parse_price_ticks_4dp(value: &str) -> Result<Price> {
-    let scaled = parse_scaled_4_u64(value)?;
+    let scaled = parse_scaled::<4>(value)?;
     if scaled < MIN_PRICE_TICKS as u64 {
         return Err(PolyfillError::validation("Invalid price"));
     }
@@ -238,24 +277,20 @@ fn parse_price_ticks_4dp(value: &str) -> Result<Price> {
 }
 
 #[inline]
-fn parse_qty_scaled_4dp(value: &str) -> Result<Qty> {
-    let scaled = parse_scaled_4_u64(value)?;
-    if scaled > MAX_QTY as u64 {
-        return Err(PolyfillError::validation("Invalid size"));
-    }
-
-    Ok(scaled as Qty)
+fn parse_qty_micros(value: &str) -> Result<Micros> {
+    Micros::try_from(parse_scaled::<6>(value)?)
+        .map_err(|_| PolyfillError::validation("Invalid size"))
 }
 
 #[inline]
-fn parse_scaled_4_u64(value: &str) -> Result<u64> {
+fn parse_scaled<const PLACES: u32>(value: &str) -> Result<u64> {
     if value.is_empty() {
         return Err(PolyfillError::parse("invalid decimal", None));
     }
 
     let mut whole = 0u64;
     let mut frac = 0u64;
-    let mut frac_digits = 0u8;
+    let mut frac_digits = 0u32;
     let mut seen_dot = false;
     let mut seen_digit = false;
 
@@ -265,7 +300,7 @@ fn parse_scaled_4_u64(value: &str) -> Result<u64> {
                 seen_digit = true;
                 let digit = (byte - b'0') as u64;
                 if seen_dot {
-                    if frac_digits >= 4 {
+                    if frac_digits >= PLACES {
                         if digit != 0 {
                             return Err(PolyfillError::parse("too many decimal places", None));
                         }
@@ -294,13 +329,13 @@ fn parse_scaled_4_u64(value: &str) -> Result<u64> {
         return Err(PolyfillError::parse("invalid decimal", None));
     }
 
-    while frac_digits < 4 {
+    while frac_digits < PLACES {
         frac *= 10;
         frac_digits += 1;
     }
 
     whole
-        .checked_mul(SCALE_FACTOR as u64)
+        .checked_mul(10_u64.pow(PLACES))
         .and_then(|x| x.checked_add(frac))
         .ok_or_else(|| PolyfillError::parse("scaled value overflow", None))
 }
@@ -323,12 +358,12 @@ mod tests {
 
     #[test]
     fn fixed_point_parser_matches_expected_qty_units() {
-        assert_eq!(parse_qty_scaled_4dp("100.0").unwrap(), 1_000_000);
-        assert_eq!(parse_qty_scaled_4dp("0.0000").unwrap(), 0);
-        assert_eq!(parse_qty_scaled_4dp("1.234500").unwrap(), 12_345);
-        assert!(parse_qty_scaled_4dp("-50.5").is_err());
-        assert!(parse_qty_scaled_4dp("0.00004").is_err());
-        assert!(parse_qty_scaled_4dp("0.00005").is_err());
+        assert_eq!(parse_qty_micros("100.0").unwrap(), 100_000_000);
+        assert_eq!(parse_qty_micros("0.0000").unwrap(), 0);
+        assert_eq!(parse_qty_micros("1.234500").unwrap(), 1_234_500);
+        assert!(parse_qty_micros("-50.5").is_err());
+        assert_eq!(parse_qty_micros("0.000001").unwrap(), 1);
+        assert!(parse_qty_micros("0.0000001").is_err());
     }
 
     #[test]
@@ -374,6 +409,8 @@ mod tests {
                     size: dec!(20),
                 }],
                 hash: None,
+                epoch: None,
+                seq: None,
             })
             .unwrap();
 
@@ -414,6 +451,8 @@ mod tests {
                     size: dec!(20),
                 }],
                 hash: None,
+                epoch: None,
+                seq: None,
             })
             .unwrap();
 

@@ -102,9 +102,17 @@ Real-world Polymarket API latency broken down by request phase:
 
 Run the WS hot-path benchmark locally with `cargo bench --bench ws_hot_path`.
 
-**Parsing paths:** `polyfill-rs` keeps two parsing layers on purpose. The allocation-sensitive WS `book` path uses `WsBookUpdateProcessor` in `src/ws_hot_path.rs`, which walks a reusable `simd-json` tape and applies fixed-point book levels directly. The generic stream parser in `src/decode.rs` is an ergonomic compatibility path: it parses through `serde_json::Value` so it can tolerate batches, unknown event types, and mixed message shapes. Likewise, several generic numeric/decimal deserializers in `src/decode.rs` accept string-or-number API fields through `serde_json::Value`; they are not the zero-allocation hot path.
+**Parsing paths**
 
-**WebSocket snapshot ordering:** Polymarket `book` messages expose a millisecond `timestamp` and optional `hash`, but no monotonic server sequence/version. The book applier treats newer timestamps as newer, rejects older timestamps, suppresses exact same-timestamp/same-hash duplicates, and accepts same-timestamp/different-hash snapshots in websocket arrival order. The hash distinguishes duplicate vs distinct state; it is not a logical ordering key.
+`WsBookUpdateProcessor` in `src/ws_hot_path.rs` reads `book` and `price_change` events from a reusable `simd-json` tape and applies them directly to the book. The general stream parser in `src/decode.rs` uses `serde_json::Value` to handle mixed batches and unknown event types. It can allocate when decoding messages and converting numeric fields.
+
+**WebSocket book ordering**
+
+Two snapshots can share a millisecond timestamp and an empty `hash` even when the best bid has changed. `WebSocketBookApplier` tracks [Polymarket’s `epoch` and `seq`](https://docs.polymarket.com/market-data/realtime-data#keep-a-local-order-book-in-sync) separately for each outcome. A `book` snapshot includes all changes through its `seq`. The applier skips older snapshots and changes already covered by the book. If the initial snapshot has no sequence, tracking starts with the first numbered change. A gap before that change cannot be detected.
+
+Keep polling the stream. If a change skips a number, loses its sequence or starts a new epoch, the applier clears that outcome and resubscribes for a fresh snapshot. Custom transports using `WsBookUpdateProcessor` must resubscribe for each ID in `WsBookApplyStats::resync_assets`. Read `OrderBook::ws_cursor` for the current position. The existing `sequence` field still tracks legacy deltas.
+
+Book sizes retain six decimal places. Use the `Decimal` views such as `best_bid()` for full precision. The `FastBookLevel` views still use four decimal places and truncate smaller fractions.
 
 **Key Performance Optimizations:**
 

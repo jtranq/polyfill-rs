@@ -6,7 +6,10 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::{stream, SinkExt, Stream, StreamExt};
-use polyfill_rs::{types::OrderSummary, Side, StreamMessage};
+use polyfill_rs::{
+    types::{BookCursor, ChangeAction, OrderSummary},
+    Side, StreamMessage,
+};
 use rust_decimal::Decimal;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -51,6 +54,7 @@ struct Book {
     bids: BTreeMap<Decimal, Decimal>,
     asks: BTreeMap<Decimal, Decimal>,
     ready: bool,
+    cursor: BookCursor,
     updates: u64,
     received_at: Option<Instant>,
 }
@@ -61,6 +65,12 @@ impl Book {
             StreamMessage::Book(snapshot) if snapshot.asset_id == token_id => {
                 let bids = levels(snapshot.bids)?;
                 let asks = levels(snapshot.asks)?;
+                if !self
+                    .cursor
+                    .on_snapshot(snapshot.epoch.as_deref(), snapshot.seq)?
+                {
+                    return Ok(false);
+                }
                 // `book` always replaces BOTH sides, including omitted levels.
                 self.bids = bids;
                 self.asks = asks;
@@ -85,7 +95,15 @@ impl Book {
                 if !self.ready || changes.is_empty() {
                     return Ok(false);
                 }
+                let mut applied = false;
                 for change in changes {
+                    match self.cursor.on_change(change.epoch.as_deref(), change.seq) {
+                        ChangeAction::Ignore => continue,
+                        ChangeAction::Resubscribe => {
+                            bail!("Lost book sequence, requesting a new snapshot")
+                        },
+                        ChangeAction::Apply => applied = true,
+                    }
                     let side = match change.side {
                         Side::BUY => &mut self.bids,
                         Side::SELL => &mut self.asks,
@@ -93,8 +111,9 @@ impl Book {
                     // Size is the new aggregate at this price, not an amount to add.
                     set_level(side, change.price, change.size.expect("validated size"));
                 }
-                // Preserve WS arrival order, including multiple events with the
-                // same millisecond timestamp. The protocol supplies no sequence ID.
+                if !applied {
+                    return Ok(false);
+                }
                 self.mark_update();
                 Ok(true)
             },

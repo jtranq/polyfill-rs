@@ -357,6 +357,101 @@ impl FastBookLevel {
     }
 }
 
+/// Synchronization state for one outcome on a market WebSocket.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BookCursor {
+    /// Ignore changes until a full book arrives.
+    #[default]
+    AwaitingSnapshot,
+    /// A subscription snapshot can omit both sequencing fields.
+    Unsequenced,
+    /// Last change included in the local book.
+    Sequenced { epoch: String, seq: u64 },
+}
+
+/// How to handle one entry in a WebSocket `price_changes` array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangeAction {
+    Apply,
+    Ignore,
+    Resubscribe,
+}
+
+impl BookCursor {
+    /// A snapshot can skip ahead, start a new epoch or reset sequencing.
+    pub(crate) fn accepts_snapshot(
+        &self,
+        epoch: Option<&str>,
+        seq: Option<u64>,
+    ) -> crate::Result<bool> {
+        match (epoch, seq) {
+            (None, None) => Ok(true),
+            (Some(epoch), Some(seq)) if !epoch.is_empty() => Ok(!matches!(
+                self, Self::Sequenced { epoch: current, seq: last } if current == epoch && seq < *last
+            )),
+            _ => Err(crate::PolyfillError::validation("Incomplete book sequence")),
+        }
+    }
+
+    /// Record a validated snapshot if it is current.
+    pub fn on_snapshot(&mut self, epoch: Option<&str>, seq: Option<u64>) -> crate::Result<bool> {
+        if !self.accepts_snapshot(epoch, seq)? {
+            return Ok(false);
+        }
+        match (epoch, seq) {
+            (Some(epoch), Some(seq)) => match self {
+                Self::Sequenced {
+                    epoch: current,
+                    seq: last,
+                } if current == epoch => *last = seq,
+                _ => {
+                    *self = Self::Sequenced {
+                        epoch: epoch.to_owned(),
+                        seq,
+                    }
+                },
+            },
+            _ => *self = Self::Unsequenced,
+        }
+        Ok(true)
+    }
+
+    /// Advance only after validating the level. Discard the book on `Resubscribe`.
+    #[must_use]
+    pub fn on_change(&mut self, epoch: Option<&str>, seq: Option<u64>) -> ChangeAction {
+        match (&mut *self, epoch, seq) {
+            (Self::AwaitingSnapshot, _, _) => return ChangeAction::Ignore,
+            (Self::Unsequenced, None, None) => return ChangeAction::Apply,
+            (Self::Unsequenced, Some(epoch), Some(seq)) if !epoch.is_empty() => {
+                *self = Self::Sequenced {
+                    epoch: epoch.to_owned(),
+                    seq,
+                };
+                return ChangeAction::Apply;
+            },
+            (
+                Self::Sequenced {
+                    epoch: current,
+                    seq: last,
+                },
+                Some(epoch),
+                Some(seq),
+            ) if current == epoch => {
+                if seq <= *last {
+                    return ChangeAction::Ignore;
+                }
+                if seq == *last + 1 {
+                    *last = seq;
+                    return ChangeAction::Apply;
+                }
+            },
+            _ => {},
+        }
+        *self = Self::AwaitingSnapshot;
+        ChangeAction::Resubscribe
+    }
+}
+
 /// Full order book state
 #[derive(Debug, Clone, Serialize)]
 pub struct OrderBook {
@@ -378,6 +473,8 @@ pub struct OrderBook {
     pub last_delta_sequence: u64,
     /// Last accepted full-book snapshot timestamp in milliseconds.
     pub last_snapshot_timestamp_ms: u64,
+    /// Position on the market WebSocket, independent of legacy delta sequences.
+    pub ws_cursor: BookCursor,
 }
 
 impl<'de> Deserialize<'de> for OrderBook {
@@ -396,6 +493,8 @@ impl<'de> Deserialize<'de> for OrderBook {
             last_delta_sequence: Option<u64>,
             #[serde(default)]
             last_snapshot_timestamp_ms: Option<u64>,
+            #[serde(default)]
+            ws_cursor: BookCursor,
         }
 
         let wire = WireOrderBook::deserialize(deserializer)?;
@@ -407,6 +506,7 @@ impl<'de> Deserialize<'de> for OrderBook {
             sequence: wire.sequence,
             last_delta_sequence: wire.last_delta_sequence.unwrap_or(wire.sequence),
             last_snapshot_timestamp_ms: wire.last_snapshot_timestamp_ms.unwrap_or_default(),
+            ws_cursor: wire.ws_cursor,
         })
     }
 }
@@ -945,7 +1045,7 @@ pub struct WssSubscription {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event_type")]
 pub enum StreamMessage {
-    /// Full or incremental orderbook update
+    /// Full order book snapshot
     #[serde(rename = "book")]
     Book(BookUpdate),
     /// Price change notification (single or batched)
@@ -977,12 +1077,7 @@ pub enum StreamMessage {
     Unknown,
 }
 
-/// Orderbook update message (full snapshot or delta).
-///
-/// WebSocket `book` messages expose a millisecond timestamp and optional book hash, but no
-/// monotonic server sequence/version. Same-timestamp messages with different hashes are therefore
-/// ordered by websocket arrival order by the book applier; the hash is a duplicate/state
-/// discriminator, not a logical ordering key.
+/// Full WebSocket snapshot. A numbered snapshot includes all changes through `seq`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookUpdate {
     pub asset_id: String,
@@ -994,12 +1089,19 @@ pub struct BookUpdate {
     pub bids: Vec<OrderSummary>,
     #[serde(deserialize_with = "crate::decode::deserializers::vec_from_null")]
     pub asks: Vec<OrderSummary>,
-    /// Exchange-provided snapshot hash.
-    ///
-    /// Used to suppress exact duplicate same-timestamp snapshots and to allow distinct
-    /// same-timestamp states. It does not encode ordering.
+    /// Deprecated. The live feed sends an empty string.
     #[serde(default)]
     pub hash: Option<String>,
+    /// Publisher instance. Sequence numbers only compare within one epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+    /// Last included change for this outcome. Zero is a valid sequence number.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::decode::deserializers::optional_number_from_string"
+    )]
+    pub seq: Option<u64>,
 }
 
 /// Unified wire format for `price_change` events.
@@ -1025,8 +1127,19 @@ pub struct PriceChangeEntry {
     )]
     pub size: Option<Decimal>,
     pub side: Side,
+    /// Deprecated. The live feed sends an empty string.
     #[serde(default)]
     pub hash: Option<String>,
+    /// Publisher instance. Sequence numbers only compare within one epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<String>,
+    /// Sequence of this level change. Zero is a valid sequence number.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::decode::deserializers::optional_number_from_string"
+    )]
+    pub seq: Option<u64>,
     #[serde(
         default,
         deserialize_with = "crate::decode::deserializers::optional_decimal_from_string"
