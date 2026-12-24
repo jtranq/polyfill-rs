@@ -2,7 +2,7 @@
 //! completed values so an old HTTP response cannot repopulate a new entry.
 use crate::errors::{PolyfillError, Result};
 use crate::types::OrderBookSummary;
-use futures::StreamExt;
+use futures::{stream::FuturesUnordered, StreamExt};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -310,24 +310,42 @@ impl super::ClobClient {
         let cache = &self.order_metadata;
         let ticks = cache.ticks.due_keys(origin, ttl, ahead);
         let risks = cache.risks.due_keys(origin, ttl, ahead);
-        let tick_reads = futures::stream::iter(ticks).for_each_concurrent(4, |key| async move {
-            let result = cache
-                .ticks
-                .refresh(origin, &key, ttl, ahead, self.fetch_tick_size(&key))
-                .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, token = key, "Tick size refresh failed");
+        let tick_reads = async {
+            let mut pending = FuturesUnordered::new();
+            for key in ticks {
+                if pending.len() == 4 {
+                    pending.next().await;
+                }
+                pending.push(async move {
+                    let result = cache
+                        .ticks
+                        .refresh(origin, &key, ttl, ahead, self.fetch_tick_size(&key))
+                        .await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, token = key, "Tick size refresh failed");
+                    }
+                });
             }
-        });
-        let risk_reads = futures::stream::iter(risks).for_each_concurrent(4, |key| async move {
-            let result = cache
-                .risks
-                .refresh(origin, &key, ttl, ahead, self.fetch_neg_risk(&key))
-                .await;
-            if let Err(error) = result {
-                tracing::warn!(%error, token = key, "Negative risk refresh failed");
+            while pending.next().await.is_some() {}
+        };
+        let risk_reads = async {
+            let mut pending = FuturesUnordered::new();
+            for key in risks {
+                if pending.len() == 4 {
+                    pending.next().await;
+                }
+                pending.push(async move {
+                    let result = cache
+                        .risks
+                        .refresh(origin, &key, ttl, ahead, self.fetch_neg_risk(&key))
+                        .await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, token = key, "Negative risk refresh failed");
+                    }
+                });
             }
-        });
+            while pending.next().await.is_some() {}
+        };
         tokio::join!(tick_reads, risk_reads);
     }
 }
