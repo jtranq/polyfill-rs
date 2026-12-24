@@ -48,6 +48,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Repeated limit orders
+
+For repeated orders on one token, call `prepare_order_path` once on an authenticated client. It fetches the tick size and negative risk flag. Each call to `create_and_post_prepared_order` then checks the price locally, signs the order and sends only `POST /order`.
+
+```rust
+use polyfill_rs::Side;
+use rust_decimal::Decimal;
+
+let path = client.prepare_order_path(token_id, None, None, None).await?;
+for price in [Decimal::new(45, 2), Decimal::new(46, 2)] {
+    client.create_and_post_prepared_order(
+        &path, Side::BUY, price, Decimal::from(10), None, None,
+    ).await?;
+}
+```
+
+The path keeps its original settings until you replace it. Call `path.invalidate()` when a `tick_size_change` event matches `path.token_id()`, when the risk setting changes or when you may have missed updates during a disconnect. This disables new orders through all clones. Prepare a new path before resuming. Invalidation does not cancel orders already in progress.
+
 ## Performance Comparison
 
 **Real-World API Performance (with network I/O)**

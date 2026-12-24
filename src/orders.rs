@@ -18,6 +18,8 @@ use rand::Rng;
 use rust_decimal::Decimal;
 use rust_decimal::RoundingStrategy::{AwayFromZero, MidpointTowardZero, ToZero};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BYTES32_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -61,13 +63,18 @@ pub struct OrderBuilder {
     funder_checksum: String,
 }
 
-/// Prepared low-latency order path for a single market/token configuration.
+/// Signing inputs for one token. Clones share the same invalidation flag.
+///
+/// This snapshot does not track market changes. Call [`Self::invalidate`] when
+/// the tick size or risk settings change and prepare a new path before trading.
 #[derive(Clone)]
 pub struct PreparedOrderPath {
     builder: OrderBuilder,
     chain_id: u64,
     token_id: String,
     token_id_u256: U256,
+    tick_size: Decimal,
+    invalidated: Arc<AtomicBool>,
     round_config: RoundConfig,
     domain: PreparedOrderDomain,
     builder_bytes: B256,
@@ -395,6 +402,8 @@ impl OrderBuilder {
             chain_id,
             token_id,
             token_id_u256,
+            tick_size,
+            invalidated: Arc::new(AtomicBool::new(false)),
             round_config,
             domain,
             builder_bytes,
@@ -685,7 +694,43 @@ impl OrderBuilder {
     }
 }
 
+pub(crate) fn validate_price(price: Decimal, tick_size: Decimal) -> Result<()> {
+    if price < tick_size || price > Decimal::ONE - tick_size {
+        return Err(PolyfillError::validation(
+            "Price is not in range of tick_size",
+        ));
+    }
+    Ok(())
+}
+
 impl PreparedOrderPath {
+    /// The asset ID to match against tick size change events.
+    pub fn token_id(&self) -> &str {
+        &self.token_id
+    }
+
+    /// Prevent new orders through this path and all its clones.
+    /// Orders already being signed or submitted are unaffected.
+    pub fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    fn validate(&self, price: Decimal) -> Result<()> {
+        if self.invalidated.load(Ordering::Acquire) {
+            return Err(PolyfillError::validation(
+                "Prepared order path has been invalidated",
+            ));
+        }
+        validate_price(price, self.tick_size)
+    }
+
+    pub(crate) fn matches_builder(&self, chain_id: u64, builder: &OrderBuilder) -> bool {
+        self.chain_id == chain_id
+            && self.builder.signer_address == builder.signer_address
+            && self.builder.funder == builder.funder
+            && self.builder.sig_type == builder.sig_type
+    }
+
     /// Create and sign a limit order using the cached market/token context.
     pub fn create_limit_order(
         &self,
@@ -694,6 +739,7 @@ impl PreparedOrderPath {
         size: Decimal,
         expiration: Option<u64>,
     ) -> Result<SignedOrderRequest> {
+        self.validate(price)?;
         let (maker_amount, taker_amount) =
             self.builder
                 .get_order_amounts(side, size, price, &self.round_config)?;
@@ -715,6 +761,7 @@ impl PreparedOrderPath {
             ));
         }
 
+        self.validate(price)?;
         let (maker_amount, taker_amount) =
             self.builder
                 .get_market_order_amounts(side, amount, price, &self.round_config)?;
