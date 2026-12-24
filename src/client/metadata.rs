@@ -218,7 +218,17 @@ impl<T: Clone + PartialEq> Cache<T> {
             };
             entry.begin(true)
         };
-        self.resolve(key, lookup, fetch).await.map(|_| ())
+        // An expired foreground reader may join us. Do not let it consume a
+        // response that has already outlived its own cache lifetime.
+        let started = Instant::now();
+        self.resolve(key, lookup, async {
+            match tokio::time::timeout(ttl, fetch).await {
+                Ok(result) if started.elapsed() < ttl => result,
+                _ => Err(PolyfillError::timeout(ttl, "background metadata refresh")),
+            }
+        })
+        .await
+        .map(|_| ())
     }
 
     async fn resolve(
@@ -396,6 +406,33 @@ mod tests {
         read.await.unwrap();
         assert_eq!(order.await.unwrap().value, 2);
         assert!(old.value().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_refresh_cannot_supply_expired_data_to_an_order() {
+        let cache = Cache::default();
+        let old = cache
+            .get("host", "123", TTL, async { Ok(true) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        let mut refresh =
+            Box::pin(cache.refresh("host", "123", TTL, AHEAD, std::future::pending()));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        tokio::time::advance(AHEAD).await;
+        let mut order = Box::pin(cache.get("host", "123", TTL, async { panic!("must join") }));
+        assert!(futures::poll!(&mut order).is_pending());
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(matches!(refresh.await, Err(PolyfillError::Timeout { .. })));
+        assert!(matches!(order.await, Err(PolyfillError::Timeout { .. })));
+        assert!(old.value().is_err());
+        assert!(
+            !cache
+                .get("host", "123", TTL, async { Ok(false) })
+                .await
+                .unwrap()
+                .value
+        );
     }
 
     #[tokio::test(start_paused = true)]
