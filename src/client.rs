@@ -888,6 +888,11 @@ impl ClobClient {
                         "Tick size {} is smaller than min_tick_size {} for token_id: {}",
                         t, min_tick_size, token_id
                     )))
+                } else if t > Decimal::ONE || !crate::types::is_price_tick_aligned(t, min_tick_size)
+                {
+                    Err(PolyfillError::validation(format!(
+                        "Tick size {t} is not a multiple of min_tick_size {min_tick_size}"
+                    )))
                 } else {
                     Ok(t)
                 }
@@ -967,7 +972,7 @@ impl ClobClient {
         )
     }
 
-    /// Create an order
+    /// Sign a limit order at an exact multiple of the tick size.
     pub async fn create_order(
         &self,
         order_args: &OrderArgs,
@@ -983,16 +988,13 @@ impl ClobClient {
             order_args.builder_code = self.builder_code.clone();
         }
 
-        crate::orders::validate_price(
-            order_args.price,
-            create_order_options.tick_size.expect("Should be filled"),
-        )?;
-
         order_builder.create_order(self.chain_id, &order_args, &create_order_options)
     }
 
     /// Create a market order using the book snapshot for prices, tick size and
     /// negative risk. A buy with a balance also looks up fees for the book's market.
+    /// Price limits must be exact multiples of the tick size. The final share count
+    /// must meet the book's minimum after fees and rounding.
     pub async fn create_market_order(
         &self,
         order_args: &MarketOrderArgs,
@@ -1044,21 +1046,12 @@ impl ClobClient {
             order_args.order_type,
         )?;
 
-        let price = match order_args.price_limit {
-            Some(limit) => {
-                let limit_ok = match order_args.side {
-                    Side::BUY => market_price <= limit,
-                    Side::SELL => market_price >= limit,
-                };
-                if !limit_ok {
-                    return Err(PolyfillError::validation(format!(
-                        "Calculated market price {market_price} violates price_limit {limit}"
-                    )));
-                }
-                limit
-            },
-            None => market_price,
-        };
+        crate::orders::validate_price_limit(&order_args, market_price)?;
+        let price = order_args.price_limit.unwrap_or(market_price);
+        crate::orders::validate_price(
+            price,
+            create_order_options.tick_size.expect("Should be filled"),
+        )?;
 
         if order_args.side == Side::BUY {
             if let Some(user_balance) = order_args.user_usdc_balance {
@@ -1082,12 +1075,13 @@ impl ClobClient {
             }
         }
 
-        crate::orders::validate_price(
+        order_builder.create_market_order_with_min_size(
+            self.chain_id,
+            &order_args,
             price,
-            create_order_options.tick_size.expect("Should be filled"),
-        )?;
-
-        order_builder.create_market_order(self.chain_id, &order_args, price, &create_order_options)
+            &create_order_options,
+            book.min_order_size,
+        )
     }
 
     /// Post an order to the exchange
@@ -2779,6 +2773,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn signing_rejects_invalid_market_orders_before_posting() {
+        use crate::types::MarketOrderArgs;
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let book = server
+            .mock("GET", "/book?token_id=123")
+            .with_body(market_order_book().to_string())
+            .expect(5)
+            .create_async()
+            .await;
+        let fees = server
+            .mock("GET", "/clob-markets/condition-1")
+            .with_body(r#"{"fd":{"r":"0.01","e":2}}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let post = server.mock("POST", "/order").expect(0).create_async().await;
+        for (side, amount, limit, balance, reason) in [
+            (
+                Side::BUY,
+                dec!(10),
+                Some(dec!(0.506)),
+                Some(dec!(10)),
+                "tick",
+            ),
+            (Side::SELL, dec!(10), Some(dec!(0.474)), None, "tick"),
+            (Side::BUY, dec!(25), None, Some(dec!(0.01)), "zero"),
+            (
+                Side::BUY,
+                dec!(25),
+                None,
+                Some(dec!(0.50)),
+                "min_order_size",
+            ),
+            (Side::SELL, dec!(0.999), None, None, "min_order_size"),
+        ] {
+            let mut args = MarketOrderArgs::new("123", amount, side, OrderType::FOK);
+            args.price_limit = limit;
+            args.user_usdc_balance = balance;
+            let err = client
+                .create_and_post_market_order(&args, None, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PolyfillError::Validation { .. }), "{err}");
+            assert!(err.to_string().contains(reason), "{err}");
+        }
+        book.assert_async().await;
+        fees.assert_async().await;
+        post.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn market_order_checks_book_token_tick_price_and_liquidity() {
         use crate::types::MarketOrderArgs;
         use rust_decimal_macros::dec;
@@ -2991,6 +3039,17 @@ mod tests {
 
         mock.assert_async().await;
         assert_eq!(response.history.len(), 1);
+    }
+
+    #[test]
+    fn a_coarser_tick_must_still_match_the_market_increments() {
+        use rust_decimal_macros::dec;
+
+        assert!(ClobClient::validate_tick_size("123", Some(dec!(0.0025)), dec!(0.001)).is_err());
+        assert_eq!(
+            ClobClient::validate_tick_size("123", Some(dec!(0.005)), dec!(0.0025)).unwrap(),
+            dec!(0.005)
+        );
     }
 
     #[tokio::test]
