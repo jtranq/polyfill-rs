@@ -910,11 +910,10 @@ impl ClobClient {
         })
     }
 
-    /// Check if price is in valid range
-    fn is_price_in_range(&self, price: Decimal, tick_size: Decimal) -> bool {
-        let min_price = tick_size;
-        let max_price = Decimal::ONE - tick_size;
-        price >= min_price && price <= max_price
+    fn order_builder(&self) -> Result<&crate::orders::OrderBuilder> {
+        self.order_builder
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))
     }
 
     async fn get_clob_market_info_for_token(&self, token_id: &str) -> Result<ClobMarketInfo> {
@@ -926,6 +925,9 @@ impl ClobClient {
     ///
     /// This resolves tick-size/neg-risk once, then caches fixed order-path inputs such as the
     /// parsed token ID, exchange address, normalized bytes32 values, and EIP-712 domain.
+    /// Reuse the result with [`Self::create_and_post_prepared_order`].
+    /// Invalidate it and call this method again after metadata changes or a
+    /// missed market update. Pass `None` for `options` to fetch both values.
     pub async fn prepare_order_path(
         &self,
         token_id: &str,
@@ -933,10 +935,7 @@ impl ClobClient {
         builder_code: Option<&str>,
         metadata: Option<&str>,
     ) -> Result<crate::orders::PreparedOrderPath> {
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
+        let order_builder = self.order_builder()?;
 
         let create_order_options = self.get_filled_order_options(token_id, options).await?;
         let builder_code = builder_code.or(self.builder_code.as_deref());
@@ -957,10 +956,7 @@ impl ClobClient {
         order_args: &OrderArgs,
         options: Option<&CreateOrderOptions>,
     ) -> Result<SignedOrderRequest> {
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
+        let order_builder = self.order_builder()?;
 
         let create_order_options = self
             .get_filled_order_options(&order_args.token_id, options)
@@ -970,14 +966,10 @@ impl ClobClient {
             order_args.builder_code = self.builder_code.clone();
         }
 
-        if !self.is_price_in_range(
+        crate::orders::validate_price(
             order_args.price,
             create_order_options.tick_size.expect("Should be filled"),
-        ) {
-            return Err(PolyfillError::validation(
-                "Price is not in range of tick_size",
-            ));
-        }
+        )?;
 
         order_builder.create_order(self.chain_id, &order_args, &create_order_options)
     }
@@ -1025,10 +1017,7 @@ impl ClobClient {
         order_args: &MarketOrderArgs,
         options: Option<&CreateOrderOptions>,
     ) -> Result<SignedOrderRequest> {
-        let order_builder = self
-            .order_builder
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Order builder not initialized"))?;
+        let order_builder = self.order_builder()?;
 
         let create_order_options = self
             .get_filled_order_options(&order_args.token_id, options)
@@ -1098,14 +1087,10 @@ impl ClobClient {
             }
         }
 
-        if !self.is_price_in_range(
+        crate::orders::validate_price(
             price,
             create_order_options.tick_size.expect("Should be filled"),
-        ) {
-            return Err(PolyfillError::validation(
-                "Price is not in range of tick_size",
-            ));
-        }
+        )?;
 
         order_builder.create_market_order(self.chain_id, &order_args, price, &create_order_options)
     }
@@ -1169,6 +1154,28 @@ impl ClobClient {
             .json::<PostOrderResponse>()
             .await
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
+    }
+
+    /// Sign a limit order locally and submit it with one POST.
+    ///
+    /// The path fixes the token, builder code and metadata. The signing account
+    /// and chain must match this client. Price bounds use the prepared tick size.
+    pub async fn create_and_post_prepared_order(
+        &self,
+        path: &crate::orders::PreparedOrderPath,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+        expiration: Option<u64>,
+        post_options: Option<&PostOrderOptions>,
+    ) -> Result<PostOrderResponse> {
+        if !path.matches_builder(self.chain_id, self.order_builder()?) {
+            return Err(PolyfillError::validation(
+                "Prepared order path belongs to a different account or chain",
+            ));
+        }
+        let order = path.create_limit_order(side, price, size, expiration)?;
+        self.post_order(order, post_options).await
     }
 
     /// Create and post an order in one call
@@ -3492,6 +3499,120 @@ mod tests {
             "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
         assert_eq!(order.metadata, crate::orders::BYTES32_ZERO);
+    }
+
+    #[tokio::test]
+    async fn prepared_orders_only_fetch_metadata_at_preparation() {
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .create_async()
+            .await;
+        let path = client
+            .prepare_order_path("123", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(path.token_id(), "123");
+        tick.assert_async().await;
+        risk.assert_async().await;
+
+        let post = server.mock("POST", "/order")
+            .match_body(Matcher::PartialJson(json!({
+                "order": {"tokenId":"123", "side":"BUY", "expiration":"1900000000"},
+                "orderType":"GTD", "postOnly":true
+            })))
+            .with_body(r#"{"success":true,"orderID":"1","status":"live","makingAmount":"1","takingAmount":"1"}"#)
+            .expect(2)
+            .create_async().await;
+        let options = PostOrderOptions {
+            order_type: OrderType::GTD,
+            post_only: true,
+            defer_exec: false,
+        };
+        for price in [dec!(0.01), dec!(0.99)] {
+            let response = client
+                .create_and_post_prepared_order(
+                    &path,
+                    Side::BUY,
+                    price,
+                    dec!(10),
+                    Some(1_900_000_000),
+                    Some(&options),
+                )
+                .await
+                .unwrap();
+            assert!(response.success);
+        }
+        for price in [dec!(0.009), dec!(0.991), dec!(1)] {
+            let err = client
+                .create_and_post_prepared_order(&path, Side::BUY, price, dec!(10), None, None)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, PolyfillError::Validation { .. }));
+        }
+        tick.assert_async().await;
+        risk.assert_async().await;
+        post.assert_async().await;
+
+        let clone = path.clone();
+        path.invalidate();
+        assert!(clone
+            .create_limit_order(Side::BUY, dec!(0.50), dec!(10), None)
+            .is_err());
+        assert!(path
+            .create_market_order(Side::BUY, dec!(10), dec!(0.50), OrderType::FOK)
+            .is_err());
+
+        server.reset();
+        let new_tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.001"}"#)
+            .create_async()
+            .await;
+        let new_risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":true}"#)
+            .create_async()
+            .await;
+        let updated = client
+            .prepare_order_path(path.token_id(), None, None, None)
+            .await
+            .unwrap();
+        updated
+            .create_limit_order(Side::BUY, dec!(0.009), dec!(10), None)
+            .unwrap();
+        new_tick.assert_async().await;
+        new_risk.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn prepared_submission_rejects_a_different_account() {
+        use rust_decimal_macros::dec;
+
+        let server = Server::new_async().await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let other = crate::orders::OrderBuilder::new(
+            format!("0x{}", "12".repeat(32)).parse().unwrap(),
+            None,
+            None,
+        );
+        let path = other
+            .prepare_order_path(137, "123", dec!(0.01), false, None, None)
+            .unwrap();
+        let err = client
+            .create_and_post_prepared_order(&path, Side::BUY, dec!(0.50), dec!(10), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PolyfillError::Validation { .. }));
     }
 
     #[tokio::test(flavor = "multi_thread")]
