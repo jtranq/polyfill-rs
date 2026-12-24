@@ -48,6 +48,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Trading heartbeats
+
+**The first accepted heartbeat enables timeout cancellation for every open order under that API key across markets and processes.** Use one coordinated sender per key. A WebSocket `PING` does not count. See [Polymarket's heartbeat rules](https://docs.polymarket.com/trading/manage-orders#order-heartbeats).
+
+`client.trading_heartbeats()?` creates an idle stream. Poll it continuously with `futures::StreamExt::next` alongside your strategy. The first poll sends a heartbeat. Wait for acceptance before quoting. The stream sends every five seconds and yields the new ID after each acceptance. A mismatched ID gets one retry. A failed send or missed deadline ends the stream with an error. Stop quoting and reconcile open orders and fills before restarting. For manual scheduling use `client.post_heartbeat("")` once and pass each returned ID to the next call.
+
+Cancel and verify open orders before you stop polling. Dropping the stream leaves the deadline active. There is no disarm endpoint. After ten seconds without an accepted heartbeat the exchange can queue a cancellation attempt. Check the outcome because cancellation can be delayed or fail.
+
 ## Repeated limit orders
 
 For repeated orders on one token, call `prepare_order_path` once on an authenticated client. It fetches the tick size and negative risk flag. Each call to `create_and_post_prepared_order` then checks the price locally, signs the order and sends only `POST /order`.
