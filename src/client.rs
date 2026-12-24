@@ -35,6 +35,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
+mod heartbeat;
+
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, MarketOrderArgs as ClientMarketOrderArgs};
 
@@ -116,6 +118,7 @@ pub struct ClobClient {
     pub http_client: Client,
     pub base_url: String,
     chain_id: u64,
+    heartbeat_sender: tokio::sync::Mutex<()>,
     signer: Option<PrivateKeySigner>,
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
@@ -172,6 +175,26 @@ impl ClobClient {
                             })
                     })
             });
+        let (excerpt, truncated) = Self::error_excerpt(&mut response).await;
+        let mut message = format!("HTTP {status}");
+        if !excerpt.is_empty() {
+            message.push_str(": ");
+            message.push_str(&excerpt);
+        }
+        if truncated {
+            message.push_str(" [truncated]");
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            Err(PolyfillError::RateLimit {
+                message,
+                retry_after,
+            })
+        } else {
+            Err(PolyfillError::api(status.as_u16(), message))
+        }
+    }
+
+    async fn error_excerpt(response: &mut Response) -> (String, bool) {
         const MAX_ERROR_BODY_BYTES: usize = 4096;
         let mut body = Vec::new();
         while body.len() < MAX_ERROR_BODY_BYTES {
@@ -190,22 +213,7 @@ impl ClobClient {
             end -= 1;
         }
         excerpt.truncate(end);
-        let mut message = format!("HTTP {status}");
-        if !excerpt.is_empty() {
-            message.push_str(": ");
-            message.push_str(&excerpt);
-        }
-        if body.len() == MAX_ERROR_BODY_BYTES {
-            message.push_str(" [truncated]");
-        }
-        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            Err(PolyfillError::RateLimit {
-                message,
-                retry_after,
-            })
-        } else {
-            Err(PolyfillError::api(status.as_u16(), message))
-        }
+        (excerpt, body.len() == MAX_ERROR_BODY_BYTES)
     }
 
     async fn parse_json_response<T>(response: Response) -> Result<T>
@@ -243,6 +251,7 @@ impl ClobClient {
             http_client,
             base_url: host.to_string(),
             chain_id,
+            heartbeat_sender: Default::default(),
             signer: auth.signer,
             api_creds: auth.api_creds,
             builder_code: auth.builder_code,
@@ -2636,6 +2645,8 @@ mod tests {
         })
         .expect("test auth client")
     }
+
+    mod heartbeat;
 
     fn create_test_client_with_l2_auth(base_url: &str) -> ClobClient {
         let api_creds = ApiCredentials {
