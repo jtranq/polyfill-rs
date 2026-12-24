@@ -3,6 +3,8 @@
 //! This module provides a production-ready client for interacting with
 //! Polymarket, optimized for high-frequency trading environments.
 
+mod in_flight;
+
 use crate::auth::{
     create_l1_headers, create_l2_headers, create_l2_headers_with_body_bytes, PreparedApiCredentials,
 };
@@ -117,6 +119,8 @@ pub struct ClobClient {
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
     order_builder: Option<crate::orders::OrderBuilder>,
+    tick_sizes: in_flight::InFlight<Decimal>,
+    risk_flags: in_flight::InFlight<bool>,
     #[allow(dead_code)]
     connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
 }
@@ -233,6 +237,8 @@ impl ClobClient {
             api_creds: auth.api_creds,
             builder_code: auth.builder_code,
             order_builder,
+            tick_sizes: Default::default(),
+            risk_flags: Default::default(),
             connection_manager,
         }
     }
@@ -652,8 +658,15 @@ impl ClobClient {
         Ok(response.json::<PricesHistoryResponse>().await?)
     }
 
-    /// Get tick size for a token
+    /// Get the minimum tick size for a token.
+    /// Concurrent reads of the same token share a request until it completes.
     pub async fn get_tick_size(&self, token_id: &str) -> Result<Decimal> {
+        self.tick_sizes
+            .get(token_id, self.fetch_tick_size(token_id))
+            .await
+    }
+
+    async fn fetch_tick_size(&self, token_id: &str) -> Result<Decimal> {
         let response = self
             .http_client
             .get(format!("{}/tick-size", self.base_url))
@@ -846,8 +859,15 @@ impl ClobClient {
             .body(body_bytes)
     }
 
-    /// Get neg risk for a token
+    /// Get the negative risk flag for a token.
+    /// Concurrent reads of the same token share a request until it completes.
     pub async fn get_neg_risk(&self, token_id: &str) -> Result<bool> {
+        self.risk_flags
+            .get(token_id, self.fetch_neg_risk(token_id))
+            .await
+    }
+
+    async fn fetch_neg_risk(&self, token_id: &str) -> Result<bool> {
         let response = self
             .http_client
             .get(format!("{}/neg-risk", self.base_url))
@@ -898,10 +918,10 @@ impl ClobClient {
             None => (None, None),
         };
 
-        let tick_size = self.resolve_tick_size(token_id, tick_size).await?;
-        let neg_risk = match neg_risk {
-            Some(nr) => nr,
-            None => self.get_neg_risk(token_id).await?,
+        let tick = self.resolve_tick_size(token_id, tick_size);
+        let (tick_size, neg_risk) = match neg_risk {
+            Some(nr) => (tick.await?, nr),
+            None => tokio::try_join!(tick, self.get_neg_risk(token_id))?,
         };
 
         Ok(CreateOrderOptions {
@@ -923,6 +943,10 @@ impl ClobClient {
     }
 
     /// Prepare reusable order-path state for repeated orders on one token.
+    ///
+    /// Concurrent preparations share outstanding reads for the same token. If
+    /// metadata changes during preparation, discard those results and start
+    /// again once the earlier reads have finished or been cancelled.
     ///
     /// This resolves tick-size/neg-risk once, then caches fixed order-path inputs such as the
     /// parsed token ID, exchange address, normalized bytes32 values, and EIP-712 domain.
@@ -2880,6 +2904,77 @@ mod tests {
 
         mock.assert_async().await;
         assert_eq!(response.history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_preparations_share_reads_but_keep_their_own_options() {
+        use rust_decimal_macros::dec;
+
+        let mut server = Server::new_async().await;
+        let client = create_test_client_with_auth(&server.url());
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .create_async()
+            .await;
+        let finer_tick = CreateOrderOptions {
+            tick_size: Some(dec!(0.001)),
+            neg_risk: Some(true),
+        };
+        let paths = futures::future::join_all((0..8).map(|i| {
+            let options = (i == 0).then_some(&finer_tick);
+            client.prepare_order_path("123", options, None, None)
+        }))
+        .await;
+        assert!(matches!(paths[0], Err(PolyfillError::Validation { .. })));
+        assert!(paths[1..].iter().all(Result::is_ok));
+        tick.assert_async().await;
+        risk.assert_async().await;
+
+        // A later call must see fresh values. Supplied risk skips the second GET.
+        server.reset();
+        let changed = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.001"}"#)
+            .create_async()
+            .await;
+        client
+            .prepare_order_path("123", Some(&finer_tick), None, None)
+            .await
+            .unwrap();
+        changed.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn shared_rate_limit_preserves_retry_after_and_allows_fresh_request() {
+        let mut server = Server::new_async().await;
+        let client = create_test_client(&server.url());
+        let limited = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_status(429)
+            .with_header("retry-after", "7")
+            .create_async()
+            .await;
+        let results = futures::future::join_all((0..8).map(|_| client.get_neg_risk("123"))).await;
+        for result in results {
+            assert!(
+                matches!(result, Err(PolyfillError::RateLimit {retry_after: Some(delay), ..}) if delay.as_secs() == 7)
+            );
+        }
+        limited.assert_async().await;
+        server.reset();
+        let retry = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":true}"#)
+            .create_async()
+            .await;
+        assert!(client.get_neg_risk("123").await.unwrap());
+        retry.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
