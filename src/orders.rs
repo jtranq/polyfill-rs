@@ -460,17 +460,31 @@ impl OrderBuilder {
         side: Side,
         order_type: OrderType,
     ) -> Result<Decimal> {
+        Self::price_from_best(
+            positions.iter().rev().map(|l| (l.price, l.size)),
+            amount_to_match,
+            side,
+            order_type,
+        )
+    }
+
+    pub(crate) fn price_from_best(
+        levels: impl Iterator<Item = (Decimal, Decimal)>,
+        amount_to_match: Decimal,
+        side: Side,
+        order_type: OrderType,
+    ) -> Result<Decimal> {
         let mut sum = Decimal::ZERO;
         let mut last_price = None;
 
-        for level in positions.iter().rev() {
+        for (price, size) in levels {
             sum += match side {
-                Side::BUY => level.size * level.price,
-                Side::SELL => level.size,
+                Side::BUY => size * price,
+                Side::SELL => size,
             };
-            last_price = Some(level.price);
+            last_price = Some(price);
             if sum >= amount_to_match {
-                return Ok(level.price);
+                return Ok(price);
             }
         }
 

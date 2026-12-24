@@ -81,7 +81,21 @@ for price in [Decimal::new(45, 2), Decimal::new(46, 2)] {
 
 Prepared paths keep their inputs beyond the one-second expiry. Calling `path.invalidate()` disables paths sharing those inputs. A metadata change, failed refresh or eviction from the client's 1,024-entry cache for either field also disables affected paths. Prepare a new path before resuming. An invalidated lookup returns an error and cannot overwrite a later refresh. Orders already being signed or submitted are unaffected.
 
-Market orders always fetch a fresh book. Balance-adjusted buys fetch fresh fee rates by default. To reuse market rates by condition and builder rates by code, set `client.with_fee_cache_ttl(duration)`. A fee increase within that interval can push the total above the intended budget. Call `client.clear_fee_cache()` to force a refresh.
+## Market orders from a local book
+
+`create_market_order` fetches a fresh REST book. To trade from a continuously updated WebSocket book, subscribe with `with_order_metadata(&client)` and wait for a sequenced snapshot or the first numbered change after a snapshot. Prepare once per token after subscribing.
+
+```rust
+let path = client.prepare_market_order_path(token_id).await?;
+let age = std::time::Duration::from_millis(250);
+let signed = client.create_market_order_from_book(&path, &books, &args, age).await?;
+```
+
+Preparation reads `GET /book` once for the trading rules. Each order walks the full local depth. The age limit uses the exchange timestamp and requires a synchronized clock. Missing sequence information, crossed prices and stale data return errors. The client never falls back to a REST book. Use `create_and_post_market_order_from_book` to submit directly with the same `FOK` or `FAK` policy.
+
+Prepare again after a tick change, a gap or a disconnect. The path retains the minimum order size until you refresh or invalidate it. With a custom feed, call `invalidate_order_metadata` when trading rules change or continuity is lost.
+
+Balance-adjusted buys fetch fresh fee rates by default. To reuse market rates by condition and builder rates by code, set `client.with_fee_cache_ttl(duration)`. A fee increase within that interval can push the total above the intended budget. Call `client.clear_fee_cache()` to force a refresh.
 
 ## Batch orders
 

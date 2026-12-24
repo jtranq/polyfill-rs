@@ -1,5 +1,6 @@
 //! Bounded per-client metadata. Invalidation detaches pending reads as well as
 //! completed values so an old HTTP response cannot repopulate a new entry.
+use super::local_book::MarketInputs;
 use crate::errors::{PolyfillError, Result};
 use crate::types::OrderBookSummary;
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -19,15 +20,23 @@ const CAPACITY: usize = 1024;
 pub(crate) struct TokenCache {
     pub(super) ticks: Cache<Decimal>,
     pub(super) risks: Cache<bool>,
+    pub(super) markets: Cache<MarketInputs>,
 }
 
 impl TokenCache {
     pub(crate) fn invalidate(&self, token: &str) {
         self.ticks.invalidate(token);
         self.risks.invalidate(token);
+        self.markets.invalidate(token);
     }
 
     pub(super) fn check_book(&self, book: &OrderBookSummary) {
+        self.check_limit_inputs(book);
+        self.markets
+            .check_observation(&book.asset_id, &MarketInputs::from(book));
+    }
+
+    pub(super) fn check_limit_inputs(&self, book: &OrderBookSummary) {
         self.ticks
             .check_observation(&book.asset_id, &book.tick_size);
         self.risks.check_observation(&book.asset_id, &book.neg_risk);
@@ -114,6 +123,22 @@ impl<T: Clone + PartialEq> Cache<T> {
     fn invalidate(&self, key: &str) {
         if let Some(entry) = self.0.lock().pop(key) {
             entry.invalidate();
+        }
+    }
+
+    // A concurrent book read may have started before the observed change.
+    // In that case discard the pending preparation as well.
+    pub(super) fn check_field(&self, key: &str, conflicts: impl FnOnce(&T) -> bool) {
+        let entries = self.0.lock();
+        if let Some(entry) = entries.peek(key) {
+            if entry.pending.strong_count() != 0
+                || entry
+                    .cached
+                    .as_ref()
+                    .is_some_and(|(_, value)| conflicts(value))
+            {
+                entry.invalidate();
+            }
         }
     }
 
