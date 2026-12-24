@@ -217,6 +217,10 @@ fn lookup_error(error: Arc<PolyfillError>) -> PolyfillError {
         Err(shared) => shared,
     };
     match error.as_ref() {
+        Validation { message, field } => Validation {
+            message: message.clone(),
+            field: field.clone(),
+        },
         Api {
             status,
             message,
@@ -342,8 +346,10 @@ mod tests {
             .await
             .unwrap();
         tx.send(2).unwrap();
-        assert!(slow.await.is_err());
-        assert!(waiter.await.is_err());
+        for error in [slow.await.unwrap_err(), waiter.await.unwrap_err()] {
+            assert!(!error.is_critical(), "{error}");
+            assert!(matches!(error, PolyfillError::Validation { .. }));
+        }
         assert_eq!(
             cache
                 .get("host", "123", TTL, async { panic!("must hit") })
@@ -354,6 +360,21 @@ mod tests {
         );
         cache.clear();
         assert!(fresh.value().is_err());
+    }
+
+    #[test]
+    fn shared_validation_errors_preserve_the_message_and_field() {
+        let error = Arc::new(PolyfillError::Validation {
+            message: "Invalid tick size".into(),
+            field: Some("tick_size".into()),
+        });
+        for error in [lookup_error(error.clone()), lookup_error(error)] {
+            let PolyfillError::Validation { message, field } = error else {
+                panic!("Expected validation error, got {error}");
+            };
+            assert_eq!(message, "Invalid tick size");
+            assert_eq!(field.as_deref(), Some("tick_size"));
+        }
     }
 
     #[tokio::test]
