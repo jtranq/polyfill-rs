@@ -52,6 +52,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 On the same client, `create_order` and `create_and_post_order` reuse a token's minimum tick size and negative risk flag for one second. The next order after expiry refreshes both in parallel. Concurrent callers share outstanding reads. Your per-order overrides never become cached defaults. Use `client.with_order_metadata_ttl(std::time::Duration::ZERO)` to fetch fresh values on every order. Explicit calls to `get_tick_size`, `get_neg_risk` and `prepare_order_path` refresh the fields they request.
 
+To refresh active tokens before expiry, run `client.run_metadata_refresh(std::time::Duration::from_millis(200))` alongside your strategy in `tokio::select!`. The example lead time assumes the default one-second lifetime. Only tokens used by limit orders in the last cache lifetime qualify. The loop can issue up to four reads per endpoint at once. It leaves fees alone. Dropping the future stops it.
+
+While a refresh is in flight you can still use an unexpired value. After expiry the next order waits for the read. A failed refresh invalidates that field and any prepared path that used it.
+
 A tick can change before the cache expires. Connect your market stream to the same client before subscribing and keep polling it. This also works with `into_book_applier`.
 
 ```rust

@@ -2,6 +2,7 @@
 //! completed values so an old HTTP response cannot repopulate a new entry.
 use crate::errors::{PolyfillError, Result};
 use crate::types::OrderBookSummary;
+use futures::{stream::FuturesUnordered, StreamExt};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -62,9 +63,30 @@ struct Entry<T> {
     // A cancelled initializer leaves no live request. Another waiter can take over.
     pending: Weak<Lookup<T>>,
     observed_during_read: Option<T>,
+    last_used: Option<Instant>,
+    background: bool,
 }
 
 impl<T> Entry<T> {
+    fn begin(&mut self, background: bool) -> Arc<Lookup<T>> {
+        let pending = Arc::new(OnceCell::new());
+        self.observed_during_read = None;
+        self.background = background;
+        self.pending = Arc::downgrade(&pending);
+        pending
+    }
+
+    fn due(&self, origin: &str, ttl: Duration, ahead: Duration) -> bool {
+        self.origin == origin
+            && self.last_used.is_some_and(|used| used.elapsed() < ttl)
+            && self.pending.strong_count() == 0
+            && !self.invalidated.load(Ordering::Acquire)
+            && self.cached.as_ref().is_some_and(|(start, _)| {
+                let age = start.elapsed();
+                age >= ttl.saturating_sub(ahead) && age < ttl
+            })
+    }
+
     fn invalidate(&self) {
         self.invalidated.store(true, Ordering::Release);
     }
@@ -141,15 +163,21 @@ impl<T: Clone + PartialEq> Cache<T> {
                         invalidated: Arc::default(),
                         pending: Weak::new(),
                         observed_during_read: None,
+                        last_used: None,
+                        background: false,
                     },
                 );
             }
             let entry = entries
                 .get_mut(key)
                 .expect("entry was just inserted or found");
-            if let Some(pending) = entry.pending.upgrade() {
-                pending
-            } else {
+            if !ttl.is_zero() {
+                entry.last_used = Some(Instant::now());
+            }
+            let pending = entry.pending.upgrade();
+            // Explicit refreshes still block readers. Only a speculative refresh
+            // can run alongside hits on the previous, unexpired value.
+            if pending.is_none() || entry.background {
                 if let Some((start, value)) = &entry.cached {
                     if start.elapsed() < ttl {
                         return Ok(Snapshot {
@@ -158,12 +186,57 @@ impl<T: Clone + PartialEq> Cache<T> {
                         });
                     }
                 }
-                let pending = Arc::new(OnceCell::new());
-                entry.observed_during_read = None;
-                entry.pending = Arc::downgrade(&pending);
-                pending
             }
+            pending.unwrap_or_else(|| entry.begin(false))
         };
+        self.resolve(key, lookup, fetch).await
+    }
+
+    fn due_keys(&self, origin: &str, ttl: Duration, ahead: Duration) -> Vec<String> {
+        self.0
+            .lock()
+            .iter()
+            .filter(|(_, entry)| entry.due(origin, ttl, ahead))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    async fn refresh(
+        &self,
+        origin: &str,
+        key: &str,
+        ttl: Duration,
+        ahead: Duration,
+        fetch: impl Future<Output = Result<T>>,
+    ) -> Result<()> {
+        let lookup = {
+            let mut entries = self.0.lock();
+            // Recheck after waiting for a concurrency slot. Never recreate an
+            // invalidated entry or promote idle tokens in the LRU.
+            let Some(entry) = entries.peek_mut(key).filter(|e| e.due(origin, ttl, ahead)) else {
+                return Ok(());
+            };
+            entry.begin(true)
+        };
+        // An expired foreground reader may join us. Do not let it consume a
+        // response that has already outlived its own cache lifetime.
+        let started = Instant::now();
+        self.resolve(key, lookup, async {
+            match tokio::time::timeout(ttl, fetch).await {
+                Ok(result) if started.elapsed() < ttl => result,
+                _ => Err(PolyfillError::timeout(ttl, "background metadata refresh")),
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
+    async fn resolve(
+        &self,
+        key: &str,
+        lookup: Arc<Lookup<T>>,
+        fetch: impl Future<Output = Result<T>>,
+    ) -> Result<Snapshot<T>> {
         let result = lookup
             .get_or_init(|| async {
                 let start = Instant::now();
@@ -205,6 +278,75 @@ impl<T: Clone + PartialEq> Cache<T> {
             .clone();
         drop(lookup);
         result.map_err(lookup_error)
+    }
+}
+
+impl super::ClobClient {
+    /// Keep tick sizes and risk flags warm for tokens used by limit orders
+    /// within the last cache lifetime. Run once per client in a Tokio task or
+    /// `select!`. Dropping this future stops scheduling and cancels outstanding
+    /// refreshes. No task is started by the client itself.
+    ///
+    /// With the default one-second lifetime, try a lead time of 200 ms.
+    /// Requests start up to this far ahead of expiry. On failure the affected
+    /// entry and prepared paths are invalidated. No read extends the deadline.
+    pub async fn run_metadata_refresh(&self, refresh_ahead: Duration) -> Result<()> {
+        if refresh_ahead.is_zero() || refresh_ahead > self.order_metadata_ttl / 2 {
+            return Err(PolyfillError::validation(
+                "Refresh lead time must be positive and at most half the metadata lifetime",
+            ));
+        }
+        let mut timer = tokio::time::interval((refresh_ahead / 2).max(Duration::from_millis(1)));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            self.refresh_active_metadata(refresh_ahead).await;
+        }
+    }
+
+    async fn refresh_active_metadata(&self, ahead: Duration) {
+        let ttl = self.order_metadata_ttl;
+        let origin = &self.base_url;
+        let cache = &self.order_metadata;
+        let ticks = cache.ticks.due_keys(origin, ttl, ahead);
+        let risks = cache.risks.due_keys(origin, ttl, ahead);
+        let tick_reads = async {
+            let mut pending = FuturesUnordered::new();
+            for key in ticks {
+                if pending.len() == 4 {
+                    pending.next().await;
+                }
+                pending.push(async move {
+                    let result = cache
+                        .ticks
+                        .refresh(origin, &key, ttl, ahead, self.fetch_tick_size(&key))
+                        .await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, token = key, "Tick size refresh failed");
+                    }
+                });
+            }
+            while pending.next().await.is_some() {}
+        };
+        let risk_reads = async {
+            let mut pending = FuturesUnordered::new();
+            for key in risks {
+                if pending.len() == 4 {
+                    pending.next().await;
+                }
+                pending.push(async move {
+                    let result = cache
+                        .risks
+                        .refresh(origin, &key, ttl, ahead, self.fetch_neg_risk(&key))
+                        .await;
+                    if let Err(error) = result {
+                        tracing::warn!(%error, token = key, "Negative risk refresh failed");
+                    }
+                });
+            }
+            while pending.next().await.is_some() {}
+        };
+        tokio::join!(tick_reads, risk_reads);
     }
 }
 
@@ -253,6 +395,167 @@ mod tests {
     use crate::ClobClient;
 
     const TTL: Duration = Duration::from_secs(1);
+
+    const AHEAD: Duration = Duration::from_millis(200);
+
+    #[tokio::test(start_paused = true)]
+    async fn hits_do_not_wait_for_background_reads_but_expired_orders_join_them() {
+        let cache = Cache::default();
+        let old = cache
+            .get("host", "123", TTL, async { Ok(1) })
+            .await
+            .unwrap();
+        assert!(cache.due_keys("host", TTL, AHEAD).is_empty());
+        tokio::time::advance(TTL - AHEAD).await;
+        assert_eq!(cache.due_keys("host", TTL, AHEAD), ["123"]);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut read =
+            Box::pin(cache.refresh("host", "123", TTL, AHEAD, async { Ok(rx.await.unwrap()) }));
+        assert!(futures::poll!(&mut read).is_pending());
+        let hit = cache
+            .get("host", "123", TTL, async { panic!("must hit") })
+            .await
+            .unwrap();
+        assert_eq!(hit.value, 1);
+        cache
+            .refresh("host", "123", TTL, AHEAD, async { panic!("duplicate") })
+            .await
+            .unwrap();
+        tokio::time::advance(AHEAD).await;
+        let mut order = Box::pin(cache.get("host", "123", TTL, async { panic!("must join") }));
+        assert!(futures::poll!(&mut order).is_pending());
+        tx.send(2).unwrap();
+        read.await.unwrap();
+        assert_eq!(order.await.unwrap().value, 2);
+        assert!(old.value().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_refresh_cannot_supply_expired_data_to_an_order() {
+        let cache = Cache::default();
+        let old = cache
+            .get("host", "123", TTL, async { Ok(true) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        let mut refresh =
+            Box::pin(cache.refresh("host", "123", TTL, AHEAD, std::future::pending()));
+        assert!(futures::poll!(&mut refresh).is_pending());
+        tokio::time::advance(AHEAD).await;
+        let mut order = Box::pin(cache.get("host", "123", TTL, async { panic!("must join") }));
+        assert!(futures::poll!(&mut order).is_pending());
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(matches!(refresh.await, Err(PolyfillError::Timeout { .. })));
+        assert!(matches!(order.await, Err(PolyfillError::Timeout { .. })));
+        assert!(old.value().is_err());
+        assert!(
+            !cache
+                .get("host", "123", TTL, async { Ok(false) })
+                .await
+                .unwrap()
+                .value
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn background_failure_and_invalidation_do_not_restore_old_values() {
+        let cache = Cache::default();
+        let old = cache
+            .get("host", "123", TTL, async { Ok(1) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(cache
+            .refresh("host", "123", TTL, AHEAD, async { Err(changed()) })
+            .await
+            .is_err());
+        assert!(old.value().is_err());
+        cache
+            .get("host", "123", TTL, async { Ok(2) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut read =
+            Box::pin(cache.refresh("host", "123", TTL, AHEAD, async { Ok(rx.await.unwrap()) }));
+        assert!(futures::poll!(&mut read).is_pending());
+        cache.invalidate("123");
+        cache
+            .refresh("host", "123", TTL, AHEAD, async { panic!("removed") })
+            .await
+            .unwrap();
+        tx.send(3).unwrap();
+        assert!(read.await.is_err());
+        assert_eq!(
+            cache
+                .get("host", "123", TTL, async { Ok(4) })
+                .await
+                .unwrap()
+                .value,
+            4
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_refresh_loop_releases_pending_reads() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = ClobClient::new(&url);
+        let cache = &client.order_metadata.risks;
+        cache
+            .get(&url, "123", TTL, async { Ok(true) })
+            .await
+            .unwrap();
+        let mut worker = Box::pin(client.run_metadata_refresh(AHEAD));
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert!(cache.due_keys(&url, TTL, AHEAD).is_empty());
+        drop(worker);
+        assert_eq!(cache.due_keys(&url, TTL, AHEAD), ["123"]);
+    }
+
+    #[tokio::test]
+    async fn background_http_refresh_warms_both_fields_then_stops_for_idle_tokens() {
+        let mut server = mockito::Server::new_async().await;
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let client = ClobClient::new(&server.url()).with_order_metadata_ttl(TTL);
+        client
+            .get_filled_order_options("123", None, TTL)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(TTL - AHEAD).await;
+        tokio::time::resume();
+        client.refresh_active_metadata(AHEAD).await;
+        tokio::time::pause();
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(client
+            .order_metadata
+            .ticks
+            .due_keys(&client.base_url, TTL, AHEAD)
+            .is_empty());
+        tokio::time::resume();
+        client
+            .get_filled_order_options("123", None, TTL)
+            .await
+            .unwrap();
+        tick.assert_async().await;
+        risk.assert_async().await;
+        assert!(client.run_metadata_refresh(Duration::ZERO).await.is_err());
+        assert!(client.run_metadata_refresh(TTL).await.is_err());
+    }
 
     #[tokio::test]
     async fn both_lookups_start_before_either_response() {
