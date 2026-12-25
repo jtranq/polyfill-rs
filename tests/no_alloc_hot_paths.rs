@@ -6,9 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::str::FromStr;
 
 use chrono::Utc;
-use polyfill_rs::{
-    book::OrderBookManager, OrderBookImpl, Side, WebSocketStream, WsBookUpdateProcessor,
-};
+use polyfill_rs::{book::OrderBookManager, OrderBookImpl, Side, WsBookUpdateProcessor};
 use rust_decimal::Decimal;
 
 thread_local! {
@@ -569,8 +567,11 @@ fn ws_book_update_processor_full_churn_64_levels_touches_allocator() {
     );
 }
 
+#[cfg(feature = "stream")]
 #[test]
 fn no_alloc_websocket_book_applier_apply_bytes_message_existing_levels() {
+    use polyfill_rs::WebSocketStream;
+
     let asset_id = "test_asset_id";
     let manager = OrderBookManager::new(100);
     manager.get_or_create_book(asset_id).unwrap();

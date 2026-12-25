@@ -1,13 +1,10 @@
-use futures::{SinkExt, StreamExt};
 use polyfill_rs::{
     decode::parse_stream_messages,
     types::{BookCursor, ChangeAction},
-    OrderBookImpl, OrderBookManager, Side, StreamMessage, WebSocketStream, WsBookUpdateProcessor,
+    OrderBookImpl, OrderBookManager, Side, StreamMessage, WsBookUpdateProcessor,
 };
 use rust_decimal_macros::dec;
 use serde_json::{json, Value};
-use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
 fn snapshot(id: &str, seq: u64) -> Value {
     json!({
@@ -192,8 +189,14 @@ fn malformed_levels_do_not_advance_the_book() {
     );
 }
 
+#[cfg(feature = "stream")]
 #[tokio::test]
 async fn only_the_outcome_with_a_gap_is_resubscribed() {
+    use futures::{SinkExt, StreamExt};
+    use polyfill_rs::WebSocketStream;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("ws://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move {
