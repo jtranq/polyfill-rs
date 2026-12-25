@@ -6,7 +6,7 @@ use std::time::Duration;
 
 const AGE: Duration = Duration::from_secs(5);
 
-fn snapshot() -> BookUpdate {
+pub(super) fn snapshot() -> BookUpdate {
     let mut value = market_order_book();
     value["timestamp"] = json!(chrono::Utc::now().timestamp_millis());
     value["epoch"] = json!("one");

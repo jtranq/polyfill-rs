@@ -35,15 +35,17 @@
 //!         ..ClientConfig::default()
 //!     })?;
 //!
-//!     // Create and post order
+//!     // Select the signing contract once for this market.
+//!     let market = client.get_market("condition_id").await?;
+//!     let trader = client.for_exchange(market.exchange()?);
 //!     let order_args = OrderArgs::new(
-//!         "token_id",
+//!         &market.tokens[0].token_id,
 //!         Decimal::from_str("0.75").unwrap(),
 //!         Decimal::from_str("100.0").unwrap(),
 //!         Side::BUY,
 //!     );
 //!
-//!     let result = client.create_and_post_order(&order_args, None, None).await?;
+//!     let result = trader.create_and_post_order(&order_args, None, None).await?;
 //!     println!("Order posted: {:?}", result);
 //!
 //!     Ok(())
@@ -157,6 +159,7 @@ pub use crate::types::{
 pub use crate::client::{ClobClient, PolyfillClient};
 
 // Re-export compatibility types (for easy migration from polymarket-rs-client)
+pub use crate::orders::Exchange;
 pub use crate::types::OrderArgs;
 
 // Re-export error types

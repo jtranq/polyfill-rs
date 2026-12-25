@@ -136,8 +136,7 @@ const DEPOSIT_WALLET_VERSION: &str = "1";
 const ERC7739_TYPED_DATA_SIGN_SALT: B256 = B256::ZERO;
 const ORDER_TYPE_STRING: &str = "Order(uint256 salt,address maker,address signer,uint256 tokenId,uint256 makerAmount,uint256 takerAmount,uint8 side,uint8 signatureType,uint256 timestamp,bytes32 metadata,bytes32 builder)";
 
-/// V2 order signing payload. The REST body still carries `expiration`, but the EIP-712 payload
-/// follows the V2 exchange struct.
+/// Exchange V2 and V3 sign the same order fields. Only the REST body carries `expiration`.
 #[derive(Clone)]
 pub struct SignedOrderMessage {
     pub salt: U256,
@@ -161,9 +160,17 @@ pub struct PreparedOrderDomain {
 
 impl PreparedOrderDomain {
     pub fn new(chain_id: u64, verifying_contract: Address) -> Self {
+        Self::with_version(chain_id, verifying_contract, "2")
+    }
+
+    pub(crate) fn with_version(
+        chain_id: u64,
+        verifying_contract: Address,
+        version: &'static str,
+    ) -> Self {
         let domain = eip712_domain!(
             name: "Polymarket CTF Exchange",
-            version: "2",
+            version: version,
             chain_id: chain_id,
             verifying_contract: verifying_contract,
         );
@@ -236,7 +243,7 @@ pub fn sign_order_message_with_domain(
 }
 
 /// Sign a POLY_1271 deposit-wallet order using the ERC-7739 wrapper expected by
-/// Polymarket's V2 deposit wallet verifier.
+/// Polymarket's deposit wallet verifier.
 ///
 /// The order itself must have `maker == signer == deposit_wallet` and
 /// `signatureType == 3`. The EOA key signs a Solady `TypedDataSign(...)`
