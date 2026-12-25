@@ -5,6 +5,7 @@ use super::*;
 use crate::errors::StreamErrorKind;
 use crate::ClobClient;
 use futures::stream::BoxStream;
+use futures::FutureExt;
 use std::collections::HashMap;
 
 const MAX_BUFFERED: usize = 4096;
@@ -40,6 +41,15 @@ pub enum AccountEvent {
 struct Ledger {
     snapshot: AccountSnapshot,
     closed: HashSet<String>,
+}
+
+// Both feeds report last_update in seconds. The user feed can omit it
+// and supply only the time of the message in milliseconds.
+fn trade_time(trade: &TradeMessage) -> Option<Duration> {
+    trade
+        .last_update
+        .map(Duration::from_secs)
+        .or_else(|| trade.timestamp.map(Duration::from_millis))
 }
 
 impl Ledger {
@@ -86,20 +96,28 @@ impl Ledger {
             trade.status = Some(status.to_owned());
         }
         let trades = &mut self.snapshot.trades;
-        if let Some(old) = trades.get(&trade.id) {
+        if let Some(old) = trades.get_mut(&trade.id) {
+            let incoming = trade_time(&trade);
+            let previous = trade_time(old);
+            // A duplicate REST row can be newer than buffered status changes.
+            if trade.status == old.status && incoming > previous {
+                old.last_update = trade.last_update;
+                old.timestamp = trade.timestamp;
+            }
             // Confirmation can precede the original match. Keep its result
             // while allowing the late message to supply missing maker legs.
             let terminal =
                 |t: &TradeMessage| matches!(t.status.as_deref(), Some("CONFIRMED" | "FAILED"));
             if terminal(old)
                 || (!terminal(&trade)
-                    && (old.last_update > trade.last_update
+                    && (incoming < previous
                         || (trade.status.as_deref() == Some("MATCHED")
                             && old.status.is_some()
                             && old.status != trade.status)))
             {
                 trade.status.clone_from(&old.status);
                 trade.last_update = old.last_update;
+                trade.timestamp = old.timestamp;
                 if old.transaction_hash.is_some() {
                     trade.transaction_hash.clone_from(&old.transaction_hash);
                 }
@@ -229,15 +247,21 @@ impl Session<'_> {
             return self.reconcile().await;
         };
         loop {
-            if self.queued.is_empty() {
-                let messages = read_batch(socket, self.connected).await;
-                if self.connected.elapsed() >= LIVENESS_TIMEOUT
-                    && socket.last_heartbeat_response().is_some()
-                {
-                    self.attempts = 0;
-                }
-                self.queued.extend(messages?);
+            // Poll the transport before each delivery, even with a backlog.
+            // Only wait for the next frame when there is nothing to deliver.
+            let buffered = !self.queued.is_empty();
+            let read = read_batch(socket, self.connected, &mut self.queued);
+            let result = if buffered {
+                read.now_or_never().unwrap_or(Ok(()))
+            } else {
+                read.await
+            };
+            if self.connected.elapsed() >= LIVENESS_TIMEOUT
+                && socket.last_heartbeat_response().is_some()
+            {
+                self.attempts = 0;
             }
+            result?;
             while let Some(msg) = self.queued.pop_front() {
                 if let Some(event) = self.ledger.apply(msg) {
                     return Ok(event);
@@ -273,12 +297,7 @@ impl Session<'_> {
                 result = &mut reads => {
                     break result.map_err(|_| PolyfillError::timeout(LIVENESS_TIMEOUT, "account reconciliation"))??;
                 },
-                messages = read_batch(&mut socket, self.connected) => {
-                    self.queued.extend(messages?);
-                    if self.queued.len() > MAX_BUFFERED {
-                        return Err(lost("User feed overflow during reconciliation"));
-                    }
-                }
+                result = read_batch(&mut socket, self.connected, &mut self.queued) => result?,
             }
         };
         let trades = trades
@@ -325,7 +344,8 @@ fn lost(message: &str) -> PolyfillError {
 async fn read_batch(
     socket: &mut WebSocketStream,
     connected: Instant,
-) -> Result<Vec<StreamMessage>> {
+    queued: &mut VecDeque<StreamMessage>,
+) -> Result<()> {
     loop {
         let deadline = socket.last_heartbeat_response().unwrap_or(connected) + LIVENESS_TIMEOUT;
         if Instant::now() >= deadline {
@@ -335,7 +355,7 @@ async fn read_batch(
             _ = tokio::time::sleep_until(deadline) => continue,
             text = futures::future::poll_fn(|cx| socket.poll_text(cx)) => {
                 let text = text.ok_or_else(|| lost("User socket closed"))??;
-                return decode(&text);
+                return enqueue_batch(queued, &text);
             }
         }
     }
@@ -343,23 +363,25 @@ async fn read_batch(
 
 // The general market decoder can skip malformed array elements. A missing
 // private fill invalidates the whole view, so decode the complete frame first.
-fn decode(text: &str) -> Result<Vec<StreamMessage>> {
+fn enqueue_batch(queued: &mut VecDeque<StreamMessage>, text: &str) -> Result<()> {
     let messages: Vec<StreamMessage> = if text.trim_start().starts_with('[') {
         serde_json::from_str(text)
     } else {
         serde_json::from_str(text).map(|m| vec![m])
     }
     .map_err(|_| lost("Malformed user feed message"))?;
-    if messages.len() > MAX_BUFFERED
-        || messages.iter().any(|m| match m {
-            StreamMessage::Trade(t) => t.id.is_empty(),
-            StreamMessage::Order(o) => o.id.is_empty(),
-            _ => true,
-        })
-    {
+    if queued.len() + messages.len() > MAX_BUFFERED {
+        return Err(lost("User feed buffer overflow"));
+    }
+    if messages.iter().any(|m| match m {
+        StreamMessage::Trade(t) => t.id.is_empty(),
+        StreamMessage::Order(o) => o.id.is_empty(),
+        _ => true,
+    }) {
         return Err(lost("Invalid user feed batch"));
     }
-    Ok(messages)
+    queued.extend(messages);
+    Ok(())
 }
 
 #[cfg(test)]
