@@ -27,7 +27,7 @@ impl ClobClient {
         Ok(Self::ensure_success(response).await?.json().await?)
     }
 
-    fn access_request(
+    pub(super) fn access_request(
         &self,
         method: Method,
         path: &str,
