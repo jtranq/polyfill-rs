@@ -107,6 +107,17 @@ pub struct Position {
     pub metadata: PositionMetadata,
 }
 
+impl Position {
+    /// Select the exchange for this holding without guessing from the decimal ID.
+    pub fn exchange(&self) -> Result<Exchange> {
+        match (self.metadata.module.as_str(), self.metadata.module_id) {
+            ("v1_ctf", 0) => Ok(Exchange::V2),
+            ("binary" | "neg_risk" | "combo" | "directional", 1..=4) => Ok(Exchange::V3),
+            _ => Err(PolyfillError::validation("Unsupported position metadata")),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct PositionMetadata {
     pub module: String,
@@ -157,6 +168,9 @@ impl ClobClient {
 
     /// List active markets by 24-hour volume. Pass an offset for the next page.
     pub async fn gamma_markets(&self, limit: u32, offset: u32) -> Result<Vec<GammaMarket>> {
+        if limit == 0 {
+            return Err(PolyfillError::validation("Market limit must be positive"));
+        }
         let req = self
             .http_client
             .get(format!("{}/markets", self.gamma_url))

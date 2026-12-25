@@ -45,7 +45,15 @@ async fn positions_keep_decimal_precision_and_cursor() {
         .get_positions(&format!("0x{}", "11".repeat(20)), 5, Some("a+/="))
         .await
         .unwrap();
-    assert_eq!(page.data[0].current_size.to_string(), "12.345678");
+    let mut position = page.data.into_iter().next().unwrap();
+    assert_eq!(position.exchange().unwrap(), Exchange::V2);
+    position.metadata.module = "neg_risk".into();
+    assert!(position.exchange().is_err());
+    position.metadata.module_id = 2;
+    assert_eq!(position.exchange().unwrap(), Exchange::V3);
+    position.metadata.module = "unknown".into();
+    assert!(position.exchange().is_err());
+    assert_eq!(position.current_size.to_string(), "12.345678");
     assert_eq!(page.pagination.next_cursor.as_deref(), Some("next"));
     mock.assert_async().await;
 }

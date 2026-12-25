@@ -52,8 +52,28 @@ async fn live_public_endpoints() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!rows.is_empty());
     let results = c.search_events("bitcoin", 1, 2).await?;
     assert!(!results.events.is_empty());
-    let _page = c
-        .get_positions("0x1111111111111111111111111111111111111111", 1, None)
+    // An empty wallet tests pagination but misses changes to the actual position fields.
+    // Sample public trades instead of hard-coding a user's wallet in the repository.
+    let trades: serde_json::Value = c
+        .http_client
+        .get("https://data-api.polymarket.com/v2/trades?limit=5")
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
         .await?;
-    Ok(())
+    for row in trades["data"].as_array().ok_or("Missing public trades")? {
+        let Some(wallet) = row["proxy_wallet"].as_str() else {
+            continue;
+        };
+        let page = c.get_positions(wallet, 5, None).await?;
+        if !page.data.is_empty() {
+            for position in page.data {
+                let _exchange = position.exchange()?;
+                assert!(!position.token_id.is_empty());
+            }
+            return Ok(());
+        }
+    }
+    Err("No open positions in recent public trade sample".into())
 }
