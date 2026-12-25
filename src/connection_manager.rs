@@ -3,6 +3,7 @@
 //! This module provides functionality to keep connections alive and prevent
 //! connection drops that cause 200ms+ reconnection overhead.
 
+use crate::http_config::ping;
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -45,15 +46,7 @@ impl ConnectionManager {
 
         let handle = tokio::spawn(async move {
             while running.load(Ordering::Relaxed) {
-                // Send a lightweight request to keep connection alive
-                // Use /time endpoint as it's fast and doesn't require auth
-                let _ = client
-                    .get(format!("{}/time", base_url))
-                    .timeout(Duration::from_secs(5))
-                    .send()
-                    .await;
-
-                // Wait for next interval
+                let _ = ping(&client, &base_url, Duration::from_secs(5)).await;
                 tokio::time::sleep(interval).await;
             }
         });
@@ -79,12 +72,7 @@ impl ConnectionManager {
 
     /// Send a single keep-alive ping
     pub async fn ping(&self) -> Result<(), reqwest::Error> {
-        self.client
-            .get(format!("{}/time", self.base_url))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?;
-        Ok(())
+        ping(&self.client, &self.base_url, Duration::from_secs(5)).await
     }
 }
 

@@ -6,19 +6,24 @@
 use reqwest::{Client, ClientBuilder};
 use std::time::Duration;
 
-/// Connection pre-warming helper
+/// Establish a reusable connection with one public request.
 pub async fn prewarm_connections(client: &Client, base_url: &str) -> Result<(), reqwest::Error> {
-    // Make a few lightweight requests to establish connections
-    let endpoints = vec!["/ok", "/time"];
+    ping(client, base_url, Duration::from_secs(1)).await
+}
 
-    for endpoint in endpoints {
-        let _ = client
-            .get(format!("{}{}", base_url, endpoint))
-            .timeout(Duration::from_millis(1000))
-            .send()
-            .await;
-    }
-
+pub(crate) async fn ping(
+    client: &Client,
+    base_url: &str,
+    timeout: Duration,
+) -> Result<(), reqwest::Error> {
+    let mut response = client
+        .get(format!("{base_url}/time"))
+        .timeout(timeout)
+        .send()
+        .await?
+        .error_for_status()?;
+    // HTTP/1.1 can only return the socket to the pool after the body ends.
+    while response.chunk().await?.is_some() {}
     Ok(())
 }
 
@@ -125,5 +130,67 @@ mod tests {
     fn test_internet_client_creation() {
         let client = create_internet_client();
         assert!(client.is_ok());
+    }
+
+    // A split response catches helpers that stop reading after the headers.
+    // The body tells us which connection handled the next request.
+    async fn split_responses() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for id in 1.. {
+                let (socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(socket);
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        if stream.read_line(&mut line).await? == 0 {
+                            return Ok::<(), std::io::Error>(());
+                        }
+                        if line == "\r\n" {
+                            let body = id.to_string();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                                body.len()
+                            );
+                            stream.write_all(head.as_bytes()).await?;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            stream.write_all(body.as_bytes()).await?;
+                        }
+                    }
+                });
+            }
+        });
+        (url, server)
+    }
+
+    #[tokio::test]
+    async fn prewarm_and_keepalive_leave_the_first_connection_reusable() {
+        let (url, server) = split_responses().await;
+        let client = Client::builder()
+            .no_proxy()
+            .http1_only()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let manager =
+            crate::connection_manager::ConnectionManager::new(client.clone(), url.clone());
+        prewarm_connections(&client, &url).await.unwrap();
+        manager.ping().await.unwrap();
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "1");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn prewarm_reports_a_failed_connection() {
+        let endpoint = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", endpoint.local_addr().unwrap());
+        drop(endpoint);
+        let client = Client::builder().no_proxy().build().unwrap();
+        assert!(prewarm_connections(&client, &url).await.is_err());
     }
 }
