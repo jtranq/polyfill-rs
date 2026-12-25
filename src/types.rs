@@ -724,7 +724,54 @@ pub struct MarketOrderArgs {
     pub metadata: Option<String>,
 }
 
+/// A market buy normally spends collateral. Pass `args.in_shares()` to
+/// size the buy in shares instead. Sells always use shares.
+#[derive(Clone, Copy, Debug)]
+pub struct MarketOrderInput<'a> {
+    pub(crate) args: &'a MarketOrderArgs,
+    pub(crate) unit: MarketAmountUnit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarketAmountUnit {
+    Collateral,
+    Shares,
+}
+
+impl<'a> From<&MarketOrderInput<'a>> for MarketOrderInput<'a> {
+    fn from(input: &MarketOrderInput<'a>) -> Self {
+        *input
+    }
+}
+
+impl<'a> From<&'a MarketOrderArgs> for MarketOrderInput<'a> {
+    fn from(args: &'a MarketOrderArgs) -> Self {
+        Self {
+            args,
+            unit: args.side.into(),
+        }
+    }
+}
+
+impl From<Side> for MarketAmountUnit {
+    fn from(side: Side) -> Self {
+        match side {
+            Side::BUY => Self::Collateral,
+            Side::SELL => Self::Shares,
+        }
+    }
+}
+
 impl MarketOrderArgs {
+    /// Request this many shares. Share buys accept up to two decimals and
+    /// cannot also specify a collateral balance for budget adjustment.
+    pub fn in_shares(&self) -> MarketOrderInput<'_> {
+        MarketOrderInput {
+            args: self,
+            unit: MarketAmountUnit::Shares,
+        }
+    }
+
     pub fn new(token_id: &str, amount: Decimal, side: Side, order_type: OrderType) -> Self {
         Self {
             token_id: token_id.to_string(),
@@ -1341,6 +1388,9 @@ pub struct TradeMessage {
         deserialize_with = "crate::decode::deserializers::optional_number_from_string"
     )]
     pub matchtime: Option<u64>,
+    /// Exact Unix microseconds of the fill, when reported. Settlement updates use a separate clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_time_micro: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::decode::deserializers::optional_number_from_string"

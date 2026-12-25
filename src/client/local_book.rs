@@ -75,19 +75,11 @@ impl ClobClient {
         })
     }
 
-    /// Sign against full managed depth with no REST book fallback.
-    ///
-    /// `max_age` bounds the age of the exchange timestamp. This requires a
-    /// synchronized clock, a continuously polled feed and a sequenced book.
-    /// Balance-adjusted buys use the same fee lookups and TTL as REST orders.
-    /// A changed execution price while awaiting fees requires a new decision.
-    pub async fn create_market_order_from_book(
+    fn market_inputs<'a>(
         &self,
-        path: &PreparedMarketOrderPath,
-        books: &OrderBookManager,
+        path: &'a PreparedMarketOrderPath,
         args: &MarketOrderArgs,
-        max_age: Duration,
-    ) -> Result<SignedOrderRequest> {
+    ) -> Result<&'a MarketInputs> {
         if path.exchange != self.order_builder()?.exchange()
             || args.token_id != path.token_id
             || path.origin != self.base_url
@@ -97,8 +89,69 @@ impl ClobClient {
                 "Market path must match this client, exchange and token",
             ));
         }
-        let order = self.market_args(args)?;
-        let inputs = path.inputs.value()?;
+        path.inputs.value()
+    }
+
+    /// Use a price you already know. No depth or liquidity check is made.
+    /// The caller supplies the actual execution bound. Tick, minimum size,
+    /// path validity and any stricter price limit are still checked. Providing
+    /// a balance may require fee requests.
+    pub async fn create_market_order_at_price<'a>(
+        &self,
+        path: &PreparedMarketOrderPath,
+        args: impl Into<MarketOrderInput<'a>>,
+        price: Decimal,
+    ) -> Result<SignedOrderRequest> {
+        let request = args.into();
+        let inputs = self.market_inputs(path, request.args)?;
+        let mut order = self.market_args(request)?;
+        crate::orders::validate_price_limit(&order, price)?;
+        order.price_limit = Some(price);
+        self.sign_market_order(order, request.unit, None, inputs, price, || {
+            path.inputs.value().map(|_| ())
+        })
+        .await
+    }
+
+    /// Submit a supplied-price market order once with its FOK or FAK policy.
+    /// As with [`Self::create_market_order_at_price`], liquidity is not checked.
+    pub async fn create_and_post_market_order_at_price<'a>(
+        &self,
+        path: &PreparedMarketOrderPath,
+        args: impl Into<MarketOrderInput<'a>>,
+        price: Decimal,
+    ) -> Result<PostOrderResponse> {
+        let request = args.into();
+        let signed = self
+            .create_market_order_at_price(path, request, price)
+            .await?;
+        self.post_order(
+            signed,
+            Some(&PostOrderOptions {
+                order_type: request.args.order_type,
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    /// Sign against full managed depth with no REST book fallback.
+    ///
+    /// `max_age` bounds the age of the exchange timestamp. This requires a
+    /// synchronized clock, a continuously polled feed and a sequenced book.
+    /// Balance-adjusted buys use the same fee lookups and TTL as REST orders.
+    /// A changed execution price while awaiting fees requires a new decision.
+    pub async fn create_market_order_from_book<'a>(
+        &self,
+        path: &PreparedMarketOrderPath,
+        books: &OrderBookManager,
+        args: impl Into<MarketOrderInput<'a>>,
+        max_age: Duration,
+    ) -> Result<SignedOrderRequest> {
+        let request = args.into();
+        let args = request.args;
+        let inputs = self.market_inputs(path, args)?;
+        let order = self.market_args(request)?;
         let quote = || {
             books.with_book(&path.token_id, |book| {
                 if book.token_id != path.token_id
@@ -119,13 +172,13 @@ impl ClobClient {
                 crate::orders::OrderBuilder::price_from_best(
                     book.market_levels(args.side),
                     args.amount,
-                    args.side,
+                    request.unit,
                     args.order_type,
                 )
             })
         };
         let price = quote()?;
-        self.sign_market_order(order, None, inputs, price, || {
+        self.sign_market_order(order, request.unit, None, inputs, price, || {
             // Never hold a book lock over a fee request or cryptographic signing.
             if (self.order_builder()?.is_external()
                 || (args.side == Side::BUY && args.user_usdc_balance.is_some()))
@@ -141,20 +194,21 @@ impl ClobClient {
     }
 
     /// Build from managed depth and submit once using the same FOK or FAK policy.
-    pub async fn create_and_post_market_order_from_book(
+    pub async fn create_and_post_market_order_from_book<'a>(
         &self,
         path: &PreparedMarketOrderPath,
         books: &OrderBookManager,
-        args: &MarketOrderArgs,
+        args: impl Into<MarketOrderInput<'a>>,
         max_age: Duration,
     ) -> Result<PostOrderResponse> {
+        let args = args.into();
         let order = self
             .create_market_order_from_book(path, books, args, max_age)
             .await?;
         self.post_order(
             order,
             Some(&PostOrderOptions {
-                order_type: args.order_type,
+                order_type: args.args.order_type,
                 ..PostOrderOptions::default()
             }),
         )

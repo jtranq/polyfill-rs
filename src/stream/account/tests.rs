@@ -369,3 +369,27 @@ async fn failed_handshake_uses_the_retry_budget() {
     .await
     .unwrap();
 }
+
+#[test]
+fn exact_match_time_survives_reconciliation_and_settlement_updates() {
+    let mut ledger = Ledger::default();
+    let mut rest = execution("x", "MATCHED");
+    ledger
+        .trade(serde_json::from_value(rest.clone()).unwrap())
+        .unwrap();
+    let micros = "1782753357257821";
+    rest["match_time_micro"] = json!(micros);
+    let live: StreamMessage = serde_json::from_value(rest.clone()).unwrap();
+    let updated = ledger.apply(live.clone()).unwrap();
+    assert!(
+        matches!(updated, AccountEvent::Trade(t) if t.match_time_micro.as_deref()==Some(micros))
+    );
+    assert!(ledger.apply(live).is_none());
+    let exact: TradeMessage = serde_json::from_value(rest).unwrap();
+    assert_eq!(exact.match_time_micro.as_deref(), Some(micros));
+    ledger.trade(trade_at("MINED", Some(104), None)).unwrap();
+    assert_eq!(
+        ledger.snapshot.trades["x"].match_time_micro.as_deref(),
+        Some(micros)
+    );
+}

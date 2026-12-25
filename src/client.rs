@@ -3,7 +3,9 @@
 //! This module provides a production-ready client for interacting with
 //! Polymarket, optimized for high-frequency trading environments.
 
+pub mod access;
 mod local_book;
+use crate::types::{MarketAmountUnit, MarketOrderInput};
 use local_book::MarketInputs;
 pub use local_book::PreparedMarketOrderPath;
 pub(crate) mod metadata;
@@ -38,6 +40,7 @@ use std::time::Duration;
 
 mod heartbeat;
 pub mod public;
+pub mod rewards;
 
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, MarketOrderArgs as ClientMarketOrderArgs};
@@ -1138,12 +1141,13 @@ impl ClobClient {
     /// negative risk. A buy with a balance also looks up fees for the book's market.
     /// Price limits must be exact multiples of the tick size. The final share count
     /// must meet the book's minimum after fees and rounding.
-    pub async fn create_market_order(
+    pub async fn create_market_order<'a>(
         &self,
-        order_args: &MarketOrderArgs,
+        order_args: impl Into<MarketOrderInput<'a>>,
         options: Option<&CreateOrderOptions>,
     ) -> Result<SignedOrderRequest> {
-        let order_args = self.market_args(order_args)?;
+        let request = order_args.into();
+        let order_args = self.market_args(request)?;
         let book = self.get_order_book(&order_args.token_id).await?;
         if book.asset_id != order_args.token_id {
             return Err(PolyfillError::validation(
@@ -1158,11 +1162,12 @@ impl ClobClient {
         let market_price = crate::orders::OrderBuilder::price_from_best(
             levels.iter().rev().map(|l| (l.price, l.size)),
             order_args.amount,
-            order_args.side,
+            request.unit,
             order_args.order_type,
         )?;
         self.sign_market_order(
             order_args,
+            request.unit,
             options,
             &MarketInputs::from(&book),
             market_price,
@@ -1171,15 +1176,9 @@ impl ClobClient {
         .await
     }
 
-    fn market_args(&self, order_args: &MarketOrderArgs) -> Result<MarketOrderArgs> {
+    fn market_args(&self, request: MarketOrderInput<'_>) -> Result<MarketOrderArgs> {
         self.order_builder()?;
-        if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
-            return Err(PolyfillError::validation(
-                "Market orders only support FOK and FAK order types",
-            ));
-        }
-
-        let mut order_args = order_args.clone();
+        let mut order_args = request.validated_args()?.clone();
         if order_args.builder_code.is_none() {
             order_args.builder_code = self.builder_code.clone();
         }
@@ -1190,6 +1189,7 @@ impl ClobClient {
     async fn sign_market_order(
         &self,
         mut order_args: MarketOrderArgs,
+        unit: MarketAmountUnit,
         options: Option<&CreateOrderOptions>,
         book: &MarketInputs,
         market_price: Decimal,
@@ -1250,7 +1250,10 @@ impl ClobClient {
         let builder = self.order_builder()?;
         let draft = builder.create_market_order_with_min_size(
             self.chain_id,
-            &order_args,
+            MarketOrderInput {
+                args: &order_args,
+                unit,
+            },
             price,
             &create_order_options,
             book.min_order_size,
@@ -1304,11 +1307,14 @@ impl ClobClient {
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-        let bytes = Self::serialize_json_body(body)?;
-        let headers =
-            create_l2_headers_with_body_bytes(signer, api_creds, "POST", path, Some(&bytes))?;
-        let response = self
-            .create_request_with_json_bytes(Method::POST, path, headers.into_iter(), bytes)
+        // A signed order typically occupies 700–900 bytes. Reserve once for
+        // a single order and let larger batches grow as needed.
+        let mut bytes = Vec::with_capacity(1024);
+        serde_json::to_writer(&mut bytes, body)
+            .map_err(|e| PolyfillError::parse(format!("Failed to serialize body: {e}"), None))?;
+        let request = self.http_client.post(format!("{}{path}", self.base_url));
+        let response = api_creds
+            .order_request(request, signer.address(), path, bytes)?
             .send()
             .await?;
         Self::ensure_success(response)
@@ -1447,17 +1453,23 @@ impl ClobClient {
     }
 
     /// Create and post a market order in one call.
-    pub async fn create_and_post_market_order(
+    pub async fn create_and_post_market_order<'a>(
         &self,
-        order_args: &MarketOrderArgs,
+        order_args: impl Into<MarketOrderInput<'a>>,
         create_options: Option<&CreateOrderOptions>,
         post_options: Option<&PostOrderOptions>,
     ) -> Result<PostOrderResponse> {
+        let order_args = order_args.into();
         let post_options = post_options.copied().unwrap_or(PostOrderOptions {
-            order_type: order_args.order_type,
+            order_type: order_args.args.order_type,
             post_only: false,
             defer_exec: false,
         });
+        if post_options.order_type != order_args.args.order_type {
+            return Err(PolyfillError::validation(
+                "Market order policies must match",
+            ));
+        }
         let order = self.create_market_order(order_args, create_options).await?;
         self.post_order(order, Some(&post_options)).await
     }
@@ -1562,7 +1574,7 @@ impl ClobClient {
     ///
     /// This retrieves all open orders for the authenticated user. You can filter by:
     /// - Order ID (exact match)
-    /// - Asset/Token ID (all orders for a specific token)
+    /// - Asset/Token ID (requires a market ID)
     /// - Market ID (all orders for a specific market)
     ///
     /// The response includes order status, fill information, and timestamps.
@@ -1571,6 +1583,13 @@ impl ClobClient {
         params: Option<&crate::types::OpenOrderParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<crate::types::OpenOrder>> {
+        if params.is_some_and(|p| {
+            p.asset_id.is_some() && p.market.as_deref().is_none_or(|m| m.trim().is_empty())
+        }) {
+            return Err(PolyfillError::validation(
+                "market is required when filtering orders by asset_id",
+            ));
+        }
         let signer = self
             .signer
             .as_ref()
@@ -4610,6 +4629,40 @@ mod tests {
             Some(&"already filled".to_string())
         );
         assert_eq!(cancel_all.canceled, vec!["order-9".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn open_order_asset_filter_requires_a_market() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/data/orders")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("asset_id".into(), "123".into()),
+                Matcher::UrlEncoded("market".into(), "m".into()),
+            ]))
+            .with_body(r#"{"data":[],"next_cursor":"LTE="}"#)
+            .create_async()
+            .await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let mut params = crate::types::OpenOrderParams {
+            id: None,
+            asset_id: Some("123".into()),
+            market: None,
+        };
+        for market in [None, Some(" ".into())] {
+            params.market = market;
+            assert!(matches!(
+                client.get_orders(Some(&params), None).await,
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+        params.market = Some("m".into());
+        assert!(client
+            .get_orders(Some(&params), None)
+            .await
+            .unwrap()
+            .is_empty());
+        mock.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
