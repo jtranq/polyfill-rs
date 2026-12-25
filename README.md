@@ -56,6 +56,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Cancel and verify open orders before you stop polling. Dropping the stream leaves the deadline active. There is no disarm endpoint. After ten seconds without an accepted heartbeat the exchange can queue a cancellation attempt. Check the outcome because cancellation can be delayed or fail.
 
+## Native order signing
+
+Enable the `native-signing` Cargo feature to sign orders with Alloy’s `Secp256k1Signer`. This builds `libsecp256k1` and requires a C toolchain. Leave the feature off to use the default Rust `k256` signer.
+
+The client and `OrderBuilder::new` take the same inputs in both builds. Reuse the client or builder so the key is converted only once. Regular and prepared orders use the selected signer. Authentication is unchanged.
+
 ## Repeated limit orders
 
 On the same client, `create_order` and `create_and_post_order` reuse a token's minimum tick size and negative risk flag for one second. The next order after expiry refreshes both in parallel. Concurrent callers share outstanding reads. Your per-order overrides never become cached defaults. Use `client.with_order_metadata_ttl(std::time::Duration::ZERO)` to fetch fresh values on every order. Explicit calls to `get_tick_size`, `get_neg_risk` and `prepare_order_path` refresh the fields they request.

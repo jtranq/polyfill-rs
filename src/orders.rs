@@ -67,7 +67,10 @@ pub struct ContractConfig {
 /// Order builder for creating and signing orders
 #[derive(Clone)]
 pub struct OrderBuilder {
+    #[cfg(not(feature = "native-signing"))]
     signer: PrivateKeySigner,
+    #[cfg(feature = "native-signing")]
+    signer: alloy_signer_local::Secp256k1Signer,
     signer_address: Address,
     signer_checksum: String,
     sig_type: SigType,
@@ -340,6 +343,9 @@ impl OrderBuilder {
         funder: Option<Address>,
     ) -> Self {
         let sig_type = sig_type.unwrap_or(SigType::Eoa);
+        // Convert once so ordinary orders and prepared paths reuse the same signer.
+        #[cfg(feature = "native-signing")]
+        let signer = signer.into_secp256k1();
         let signer_address = signer.address();
         let signer_checksum = signer_address.to_checksum(None);
         let funder = funder.unwrap_or(signer_address);
@@ -1029,6 +1035,63 @@ mod tests {
         assert!(!object.contains_key("feeRateBps"));
         assert_eq!(order.builder, BYTES32_ZERO);
         assert_eq!(order.metadata, BYTES32_ZERO);
+    }
+
+    #[cfg(feature = "native-signing")]
+    #[test]
+    fn native_orders_match_portable_signatures() {
+        let portable: PrivateKeySigner = "22".repeat(32).parse().unwrap();
+        let wallet = alloy_primitives::address!("0x000000000000000000000000000000000000d077");
+        let options = CreateOrderOptions {
+            tick_size: Some(dec!(0.01)),
+            neg_risk: Some(true),
+        };
+        let domain = PreparedOrderDomain::new(137, exchange_address_for(137, true).unwrap());
+        for kind in [
+            SigType::Eoa,
+            SigType::PolyProxy,
+            SigType::PolyGnosisSafe,
+            SigType::Poly1271,
+        ] {
+            let funder = (kind != SigType::Eoa).then_some(wallet);
+            let builder = OrderBuilder::new(portable.clone(), Some(kind), funder);
+            let path = builder
+                .prepare_order_path(137, "123", dec!(0.01), true, None, None)
+                .unwrap();
+            let args = OrderArgs::new("123", dec!(0.50), dec!(10), Side::BUY);
+            for signed in [
+                builder.create_order(137, &args, &options).unwrap(),
+                path.create_limit_order(args.side, args.price, args.size, None)
+                    .unwrap(),
+            ] {
+                // Replay the actual salt and timestamp with the portable signer.
+                let message = SignedOrderMessage {
+                    salt: U256::from(signed.salt),
+                    maker: funder.unwrap_or(portable.address()),
+                    signer: if kind == SigType::Poly1271 {
+                        wallet
+                    } else {
+                        portable.address()
+                    },
+                    token_id: U256::from(123),
+                    maker_amount: U256::from(5_000_000),
+                    taker_amount: U256::from(10_000_000),
+                    side: Side::BUY as u8,
+                    signature_type: kind as u8,
+                    timestamp: signed.timestamp.parse().unwrap(),
+                    metadata: B256::ZERO,
+                    builder: B256::ZERO,
+                };
+                let expected = match kind {
+                    SigType::Poly1271 => sign_poly1271_order_message_with_domain(
+                        &portable, message, &domain, wallet, 137,
+                    ),
+                    _ => sign_order_message_with_domain(&portable, message, &domain),
+                }
+                .unwrap();
+                assert_eq!(signed.signature, expected, "{kind:?}");
+            }
+        }
     }
 
     #[test]
