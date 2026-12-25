@@ -39,6 +39,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 mod heartbeat;
+pub mod history;
 pub mod public;
 pub mod rewards;
 
@@ -54,12 +55,6 @@ struct TokenRequest<'a> {
 struct PriceRequest<'a> {
     token_id: &'a str,
     side: &'a str,
-}
-
-#[derive(Deserialize)]
-struct DataPage<T> {
-    data: Vec<T>,
-    next_cursor: String,
 }
 
 fn polymarket_default_headers() -> HeaderMap {
@@ -1570,146 +1565,6 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
     }
 
-    /// Get open orders with optional filtering
-    ///
-    /// This retrieves all open orders for the authenticated user. You can filter by:
-    /// - Order ID (exact match)
-    /// - Asset/Token ID (requires a market ID)
-    /// - Market ID (all orders for a specific market)
-    ///
-    /// The response includes order status, fill information, and timestamps.
-    pub async fn get_orders(
-        &self,
-        params: Option<&crate::types::OpenOrderParams>,
-        next_cursor: Option<&str>,
-    ) -> Result<Vec<crate::types::OpenOrder>> {
-        if params.is_some_and(|p| {
-            p.asset_id.is_some() && p.market.as_deref().is_none_or(|m| m.trim().is_empty())
-        }) {
-            return Err(PolyfillError::validation(
-                "market is required when filtering orders by asset_id",
-            ));
-        }
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let method = Method::GET;
-        let endpoint = "/data/orders";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let query_params = match params {
-            None => Vec::new(),
-            Some(p) => p.to_query_params(),
-        };
-
-        let mut next_cursor = next_cursor.unwrap_or("MA==").to_string(); // INITIAL_CURSOR
-        let mut output = Vec::new();
-
-        while next_cursor != "LTE=" {
-            // END_CURSOR
-            let req = self
-                .http_client
-                .request(method.clone(), format!("{}{}", self.base_url, endpoint))
-                .query(&query_params)
-                .query(&[("next_cursor", &next_cursor)]);
-
-            let r = headers
-                .clone()
-                .into_iter()
-                .fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v));
-
-            let response = r
-                .send()
-                .await
-                .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-            let response = Self::ensure_success(response).await?;
-            let page = response
-                .json::<DataPage<crate::types::OpenOrder>>()
-                .await
-                .map_err(|e| {
-                    PolyfillError::parse(format!("Failed to parse response: {}", e), None)
-                })?;
-
-            next_cursor = page.next_cursor;
-            output.extend(page.data);
-        }
-
-        Ok(output)
-    }
-
-    /// Get trade history with optional filtering
-    ///
-    /// This retrieves historical trades for the authenticated user. You can filter by:
-    /// - Trade ID (exact match)
-    /// - Maker address (trades where you were the maker)
-    /// - Market ID (trades in a specific market)
-    /// - Asset/Token ID (trades for a specific token)
-    /// - Time range (before/after timestamps)
-    ///
-    /// Trades are returned in reverse chronological order (newest first).
-    pub async fn get_trades(
-        &self,
-        trade_params: Option<&crate::types::TradeParams>,
-        next_cursor: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        let signer = self
-            .signer
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
-        let api_creds = self
-            .api_creds
-            .as_ref()
-            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-
-        let method = Method::GET;
-        let endpoint = "/data/trades";
-        let headers =
-            create_l2_headers::<Value>(signer, api_creds, method.as_str(), endpoint, None)?;
-
-        let query_params = match trade_params {
-            None => Vec::new(),
-            Some(p) => p.to_query_params(),
-        };
-
-        let mut next_cursor = next_cursor.unwrap_or("MA==").to_string(); // INITIAL_CURSOR
-        let mut output = Vec::new();
-
-        while next_cursor != "LTE=" {
-            // END_CURSOR
-            let req = self
-                .http_client
-                .request(method.clone(), format!("{}{}", self.base_url, endpoint))
-                .query(&query_params)
-                .query(&[("next_cursor", &next_cursor)]);
-
-            let r = headers
-                .clone()
-                .into_iter()
-                .fold(req, |r, (k, v)| r.header(HeaderName::from_static(k), v));
-
-            let response = r
-                .send()
-                .await
-                .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-            let response = Self::ensure_success(response).await?;
-            let page = response.json::<DataPage<Value>>().await.map_err(|e| {
-                PolyfillError::parse(format!("Failed to parse response: {}", e), None)
-            })?;
-
-            next_cursor = page.next_cursor;
-            output.extend(page.data);
-        }
-
-        Ok(output)
-    }
-
     /// Get balance and allowance information for all assets
     ///
     /// This returns the current balance and allowance for each asset in your account.
@@ -2716,6 +2571,7 @@ mod tests {
     }
 
     mod heartbeat;
+    mod history;
 
     fn create_test_client_with_l2_auth(base_url: &str) -> ClobClient {
         let api_creds = ApiCredentials {

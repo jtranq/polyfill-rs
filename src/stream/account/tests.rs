@@ -393,3 +393,37 @@ fn exact_match_time_survives_reconciliation_and_settlement_updates() {
         Some(micros)
     );
 }
+
+#[test]
+fn sparse_settlement_preserves_match_time_and_microseconds() {
+    let mut ledger = Ledger::default();
+    let mut matched = trade_at("MATCHED", Some(101), None);
+    matched.match_time_micro = Some("101000007".into());
+    ledger.trade(matched).unwrap();
+    let mut confirmed = trade_at("CONFIRMED", Some(104), None);
+    confirmed.matchtime = None;
+    let Some(AccountEvent::Trade(fill)) = ledger.trade(confirmed.clone()) else {
+        panic!("expected confirmation");
+    };
+    assert_eq!(fill.matchtime, Some(101));
+    assert_eq!(fill.match_time_micro.as_deref(), Some("101000007"));
+    assert_eq!(fill.last_update, Some(104));
+    assert!(ledger.trade(confirmed).is_none());
+}
+
+#[test]
+fn late_match_time_enriches_a_confirmed_fill_once() {
+    let mut ledger = Ledger::default();
+    let mut confirmed = trade_at("CONFIRMED", Some(104), None);
+    confirmed.matchtime = None;
+    ledger.trade(confirmed).unwrap();
+    let matched = trade_at("MATCHED", Some(101), None);
+    let Some(AccountEvent::Trade(fill)) = ledger.trade(matched.clone()) else {
+        panic!("expected match time enrichment");
+    };
+    assert_eq!(fill.status.as_deref(), Some("CONFIRMED"));
+    assert_eq!(fill.last_update, Some(104));
+    assert_eq!(fill.matchtime, Some(101));
+    assert_eq!(ledger.snapshot.trades["x"], fill);
+    assert!(ledger.trade(matched).is_none());
+}

@@ -134,11 +134,13 @@ impl Ledger {
             if trade.trader_side.is_none() {
                 trade.trader_side.clone_from(&old.trader_side);
             }
+            trade.matchtime = trade.matchtime.or(old.matchtime);
             if trade.match_time_micro.is_none() {
                 trade.match_time_micro.clone_from(&old.match_time_micro);
             }
             if trade.status == old.status
                 && trade.maker_orders == old.maker_orders
+                && trade.matchtime == old.matchtime
                 && trade.match_time_micro == old.match_time_micro
                 && trade.taker_order_id == old.taker_order_id
                 && trade.transaction_hash == old.transaction_hash
@@ -291,7 +293,7 @@ impl Session<'_> {
         let reads = async {
             tokio::try_join!(
                 self.client.get_orders(None, None),
-                self.client.get_trades(Some(&params), None)
+                self.client.account_trades(&params)
             )
         };
         let reads = tokio::time::timeout(LIVENESS_TIMEOUT, reads);
@@ -304,10 +306,6 @@ impl Session<'_> {
                 result = read_batch(&mut socket, self.connected, &mut self.queued) => result?,
             }
         };
-        let trades = trades
-            .into_iter()
-            .map(serde_json::from_value::<TradeMessage>)
-            .collect::<serde_json::Result<Vec<_>>>()?;
         // A missing order is no longer open. Its trade may still be settling.
         let mut previous = std::mem::take(&mut self.ledger.snapshot.open_orders);
         for o in orders {
