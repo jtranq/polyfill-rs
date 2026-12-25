@@ -194,10 +194,12 @@ impl<T: Clone + PartialEq> Cache<T> {
     ) -> Result<Snapshot<T>> {
         let lookup = {
             let mut entries = self.0.lock();
-            if !entries
-                .peek(key)
-                .is_some_and(|e| e.origin == origin && !e.invalidated.load(Ordering::Acquire))
+            let entry = if let Some(entry) = entries
+                .get_mut(key)
+                .filter(|e| e.origin == origin && !e.invalidated.load(Ordering::Acquire))
             {
+                entry
+            } else {
                 if let Some(old) = entries.pop(key) {
                     old.invalidate();
                 }
@@ -218,19 +220,18 @@ impl<T: Clone + PartialEq> Cache<T> {
                         background: false,
                     },
                 );
-            }
-            let entry = entries
-                .get_mut(key)
-                .expect("entry was just inserted or found");
+                entries.get_mut(key).expect("entry was just inserted")
+            };
+            let now = Instant::now();
             if !background && !ttl.is_zero() {
-                entry.last_used = Some(Instant::now());
+                entry.last_used = Some(now);
             }
             let pending = entry.pending.upgrade();
             // Explicit refreshes still block readers. Only a speculative refresh
             // can run alongside hits on the previous, unexpired value.
             if pending.is_none() || entry.background {
                 if let Some((start, value)) = &entry.cached {
-                    if start.elapsed() < ttl {
+                    if now.duration_since(*start) < ttl {
                         return Ok(Snapshot {
                             started_at: *start,
                             value: value.clone(),
