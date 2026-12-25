@@ -1123,13 +1123,13 @@ impl ClobClient {
         let rules = self
             .get_filled_order_options(&order_args.token_id, options, self.order_metadata_ttl)
             .await?;
-        let mut order_args = order_args.clone();
-        if order_args.builder_code.is_none() {
-            order_args.builder_code = self.builder_code.clone();
-        }
-
         let order = order_builder
-            .limit_draft(self.chain_id, &order_args, &rules.options)?
+            .limit_draft(
+                self.chain_id,
+                order_args,
+                &rules.options,
+                self.builder_code.as_deref(),
+            )?
             .sign()
             .await?;
         rules.tick.value()?;
@@ -1316,7 +1316,7 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to serialize body: {e}"), None))?;
         let request = self.http_client.post(format!("{}{path}", self.base_url));
         let response = api_creds
-            .order_request(request, signer.address(), path, bytes)?
+            .order_request(request, signer.address(), path, bytes)
             .send()
             .await?;
         Self::ensure_success(response)
@@ -4115,7 +4115,9 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_prepare_order_path_uses_client_builder_code() {
+    async fn limit_orders_use_client_builder_code_unless_overridden() {
+        use rust_decimal_macros::dec;
+
         let mut server = Server::new_async().await;
         let tick_size_mock = server
             .mock("GET", "/tick-size")
@@ -4155,6 +4157,14 @@ mod tests {
                 Some(1_900_000_000),
             )
             .unwrap();
+
+        let mut args = ClientOrderArgs::new("123456", dec!(0.45), dec!(12.34), Side::BUY);
+        let ordinary = client.create_order(&args, Some(&options)).await.unwrap();
+        assert_eq!(ordinary.builder, order.builder);
+        assert_eq!(args.builder_code, None);
+        args.builder_code = Some(crate::orders::BYTES32_ZERO.to_owned());
+        let overridden = client.create_order(&args, Some(&options)).await.unwrap();
+        assert_eq!(overridden.builder, crate::orders::BYTES32_ZERO);
 
         tick_size_mock.assert_async().await;
         assert_eq!(order.token_id, "123456");

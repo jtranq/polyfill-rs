@@ -170,7 +170,7 @@ async fn external_deposit_wallet_and_eoa_match_the_local_signatures() {
             };
             let args = crate::OrderArgs::new("123", dec!(0.5), dec!(5), Side::BUY);
             let signed = builder
-                .limit_draft(137, &args, &options)
+                .limit_draft(137, &args, &options, None)
                 .unwrap()
                 .sign()
                 .await
