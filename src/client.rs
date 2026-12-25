@@ -3,6 +3,7 @@
 //! This module provides a production-ready client for interacting with
 //! Polymarket, optimized for high-frequency trading environments.
 
+pub mod access;
 mod local_book;
 use crate::types::{MarketAmountUnit, MarketOrderInput};
 use local_book::MarketInputs;
