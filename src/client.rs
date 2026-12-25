@@ -1272,11 +1272,14 @@ impl ClobClient {
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-        let bytes = Self::serialize_json_body(body)?;
-        let headers =
-            create_l2_headers_with_body_bytes(signer, api_creds, "POST", path, Some(&bytes))?;
-        let response = self
-            .create_request_with_json_bytes(Method::POST, path, headers.into_iter(), bytes)
+        // A signed order typically occupies 700–900 bytes. Reserve once for
+        // a single order and let larger batches grow as needed.
+        let mut bytes = Vec::with_capacity(1024);
+        serde_json::to_writer(&mut bytes, body)
+            .map_err(|e| PolyfillError::parse(format!("Failed to serialize body: {e}"), None))?;
+        let request = self.http_client.post(format!("{}{path}", self.base_url));
+        let response = api_creds
+            .order_request(request, signer.address(), path, bytes)?
             .send()
             .await?;
         Self::ensure_success(response)

@@ -11,6 +11,7 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, sol, Eip712Domain, SolStruct};
 use base64::engine::Engine;
 use hmac::{Hmac, Mac};
+use reqwest::header::HeaderValue;
 use serde::Serialize;
 use sha2::Sha256;
 use std::borrow::Cow;
@@ -39,6 +40,8 @@ pub trait HmacApiCredentials {
 pub struct PreparedApiCredentials {
     credentials: ApiCredentials,
     decoded_secret: Arc<[u8]>,
+    key_header: HeaderValue,
+    pass_header: HeaderValue,
 }
 
 impl PreparedApiCredentials {
@@ -48,10 +51,41 @@ impl PreparedApiCredentials {
             .map(Into::into)
             .map_err(|e| PolyfillError::crypto(format!("Failed to decode base64 secret: {e}")))?;
 
+        let sensitive = |value: &str| -> Result<HeaderValue> {
+            let mut header = HeaderValue::from_str(value)
+                .map_err(|_| PolyfillError::auth("Invalid API credential header"))?;
+            header.set_sensitive(true);
+            Ok(header)
+        };
+
         Ok(Self {
+            key_header: sensitive(&credentials.api_key)?,
+            pass_header: sensitive(&credentials.passphrase)?,
             credentials,
             decoded_secret,
         })
+    }
+
+    // The signature covers the exact bytes handed to reqwest. Static headers
+    // are shared by clones and replaced together when credentials rotate.
+    pub(crate) fn order_request(
+        &self,
+        request: reqwest::RequestBuilder,
+        address: Address,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<reqwest::RequestBuilder> {
+        let timestamp = get_current_unix_time_secs();
+        let signature =
+            build_hmac_signature_bytes(&self.decoded_secret, timestamp, "POST", path, Some(&body))?;
+        Ok(request
+            .header(POLY_ADDR_HEADER, encode_prefixed(address.as_slice()))
+            .header(POLY_SIG_HEADER, signature)
+            .header(POLY_TS_HEADER, timestamp)
+            .header(POLY_API_KEY_HEADER, self.key_header.clone())
+            .header(POLY_PASS_HEADER, self.pass_header.clone())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body))
     }
 
     pub fn credentials(&self) -> &ApiCredentials {
@@ -476,6 +510,44 @@ mod tests {
     fn test_unix_timestamp() {
         let timestamp = get_current_unix_time_secs();
         assert!(timestamp > 1_600_000_000); // Should be after 2020
+    }
+
+    #[test]
+    fn order_request_signs_the_exact_bytes_sent() {
+        let creds = PreparedApiCredentials::try_new(ApiCredentials {
+            api_key: "id".into(),
+            secret: "dGVzdA==".into(),
+            passphrase: "pass".into(),
+        })
+        .unwrap();
+        let http = reqwest::Client::new();
+        for path in ["/order", "/orders"] {
+            let body = br#"{"owner":"id", "salt":12}"#.to_vec();
+            let req = creds
+                .order_request(
+                    http.post(format!("http://localhost{path}")),
+                    Address::ZERO,
+                    path,
+                    body.clone(),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            let h = req.headers();
+            let ts = h[POLY_TS_HEADER].to_str().unwrap().parse().unwrap();
+            assert_eq!(req.body().unwrap().as_bytes().unwrap(), body);
+            assert_eq!(
+                h[POLY_SIG_HEADER],
+                build_hmac_signature_bytes(b"test", ts, "POST", path, Some(&body)).unwrap()
+            );
+            assert_eq!(
+                h[POLY_ADDR_HEADER],
+                encode_prefixed(Address::ZERO.as_slice())
+            );
+            assert_eq!(h[POLY_API_KEY_HEADER], "id");
+            assert_eq!(h[POLY_PASS_HEADER], "pass");
+            assert!(h[POLY_PASS_HEADER].is_sensitive());
+        }
     }
 
     #[test]
