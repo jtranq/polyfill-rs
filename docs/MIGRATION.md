@@ -44,7 +44,7 @@ A condition ID selects a market. An order needs the decimal asset ID of a single
 | `orders(...)` and `trades(...)` | `get_orders(...)` and `get_trades(...)` fetch all pages |
 | `cancel_order(id)` and `cancel_all_orders()` | `cancel(id)` and `cancel_all()` |
 
-The SDK accepts an external signer. The built-in polyfill-rs order builder uses a local key. If your signer is remote, keep it there. An external signing integration needs separate work.
+For a remote signer, leave `config.private_key` unset and use `ClobClient::from_signer(config, signer)?` with an Alloy `Signer`. The signer receives an EIP-712 digest for authentication and orders. Keep the usual API credentials for authenticated REST requests. On prepared paths use `create_limit_order_async` or `create_market_order_async`. The synchronous methods require a local key.
 
 For authenticated trading, supply your own key and existing L2 credentials through `ClientConfig`. Match the original chain, funder and signature type. Limit size is shares. Market buys take a collateral budget and market sells take shares. Preserve the order type and execution flags when posting. A signed market order needs its original `FOK` or `FAK` policy. Use `create_and_post_market_order` to carry it through automatically.
 

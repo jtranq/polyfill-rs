@@ -69,6 +69,7 @@ tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls
 polymarket_client_sdk_v2 = { version = "=0.10.0", features = ["clob"], optional = true }
 
 [dev-dependencies]
+async-trait = "0.1"
 criterion = { version = "0.5", features = ["html_reports"] }
 tokio-test = "0.4"
 mockito = "1.0"

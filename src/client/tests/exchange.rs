@@ -26,7 +26,9 @@ fn assert_signature(client: &ClobClient, order: &SignedOrderRequest, exchange: E
         builder: order.builder.parse().unwrap(),
     };
     let domain = exchange.domain(137, Some(true)).unwrap();
-    let signer = client.signer.as_ref().unwrap();
+    let crate::auth::ClientSigner::Local(signer) = client.signer.as_ref().unwrap() else {
+        unreachable!()
+    };
     assert_eq!(
         order.signature,
         sign_order_message_with_domain(signer, message, &domain).unwrap()

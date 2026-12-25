@@ -114,13 +114,54 @@ pub struct ContractConfig {
     pub conditional_tokens: String,
 }
 
+#[cfg(feature = "native-signing")]
+type LocalSigner = alloy_signer_local::Secp256k1Signer;
+#[cfg(not(feature = "native-signing"))]
+type LocalSigner = PrivateKeySigner;
+
+#[derive(Clone)]
+enum OrderSigner {
+    Local(Arc<LocalSigner>),
+    External(crate::auth::ExternalSigner),
+}
+
+// Keep the wire request private until the signature is populated.
+pub(crate) struct OrderDraft<'a> {
+    builder: &'a OrderBuilder,
+    domain: std::borrow::Cow<'a, PreparedOrderDomain>,
+    chain_id: u64,
+    message: SignedOrderMessage,
+    request: SignedOrderRequest,
+}
+
+impl OrderDraft<'_> {
+    fn sign_local(mut self) -> Result<SignedOrderRequest> {
+        self.request.signature =
+            self.builder
+                .sign_message(self.message, &self.domain, self.chain_id)?;
+        Ok(self.request)
+    }
+
+    pub(crate) async fn sign(mut self) -> Result<SignedOrderRequest> {
+        let OrderSigner::External(signer) = &self.builder.signer else {
+            return self.sign_local();
+        };
+        self.request.signature = crate::auth::sign_external_order(
+            signer,
+            self.builder.signer_address,
+            self.message,
+            &self.domain,
+            self.chain_id,
+        )
+        .await?;
+        Ok(self.request)
+    }
+}
+
 /// Order builder for creating and signing orders
 #[derive(Clone)]
 pub struct OrderBuilder {
-    #[cfg(not(feature = "native-signing"))]
-    signer: PrivateKeySigner,
-    #[cfg(feature = "native-signing")]
-    signer: alloy_signer_local::Secp256k1Signer,
+    signer: OrderSigner,
     signer_address: Address,
     signer_checksum: String,
     sig_type: SigType,
@@ -393,11 +434,24 @@ impl OrderBuilder {
         sig_type: Option<SigType>,
         funder: Option<Address>,
     ) -> Self {
+        Self::from_client_signer(crate::auth::ClientSigner::Local(signer), sig_type, funder)
+    }
+
+    pub(crate) fn from_client_signer(
+        signer: crate::auth::ClientSigner,
+        sig_type: Option<SigType>,
+        funder: Option<Address>,
+    ) -> Self {
         let sig_type = sig_type.unwrap_or(SigType::Eoa);
-        // Convert once so ordinary orders and prepared paths reuse the same signer.
-        #[cfg(feature = "native-signing")]
-        let signer = signer.into_secp256k1();
         let signer_address = signer.address();
+        let signer = match signer {
+            crate::auth::ClientSigner::Local(local) => {
+                #[cfg(feature = "native-signing")]
+                let local = local.into_secp256k1();
+                OrderSigner::Local(Arc::new(local))
+            },
+            crate::auth::ClientSigner::External(remote) => OrderSigner::External(remote),
+        };
         let signer_checksum = signer_address.to_checksum(None);
         let funder = funder.unwrap_or(signer_address);
         let funder_checksum = funder.to_checksum(None);
@@ -577,7 +631,8 @@ impl OrderBuilder {
         price: Decimal,
         options: &CreateOrderOptions,
     ) -> Result<SignedOrderRequest> {
-        self.create_market_order_with_min_size(chain_id, order_args, price, options, Decimal::ZERO)
+        self.create_market_order_with_min_size(chain_id, order_args, price, options, Decimal::ZERO)?
+            .sign_local()
     }
 
     pub(crate) fn create_market_order_with_min_size<'a>(
@@ -587,7 +642,7 @@ impl OrderBuilder {
         price: Decimal,
         options: &CreateOrderOptions,
         min_order_size: Decimal,
-    ) -> Result<SignedOrderRequest> {
+    ) -> Result<OrderDraft<'_>> {
         let request = order_args.into();
         let order_args = request.validated_args()?;
         let tick_size = options
@@ -616,7 +671,7 @@ impl OrderBuilder {
             )?
         };
 
-        self.build_signed_order(
+        self.order_draft(
             order_args.token_id.clone(),
             order_args.side,
             chain_id,
@@ -636,6 +691,16 @@ impl OrderBuilder {
         order_args: &OrderArgs,
         options: &CreateOrderOptions,
     ) -> Result<SignedOrderRequest> {
+        self.limit_draft(chain_id, order_args, options)?
+            .sign_local()
+    }
+
+    pub(crate) fn limit_draft(
+        &self,
+        chain_id: u64,
+        order_args: &OrderArgs,
+        options: &CreateOrderOptions,
+    ) -> Result<OrderDraft<'_>> {
         let tick_size = options
             .tick_size
             .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
@@ -649,7 +714,7 @@ impl OrderBuilder {
             &round_config,
         )?;
 
-        self.build_signed_order(
+        self.order_draft(
             order_args.token_id.clone(),
             order_args.side,
             chain_id,
@@ -662,9 +727,9 @@ impl OrderBuilder {
         )
     }
 
-    /// Build and sign an order
+    /// Build the order and its exact signing inputs
     #[allow(clippy::too_many_arguments)]
-    fn build_signed_order(
+    fn order_draft(
         &self,
         token_id: String,
         side: Side,
@@ -675,7 +740,7 @@ impl OrderBuilder {
         expiration: u64,
         builder_code: Option<&str>,
         metadata: Option<&str>,
-    ) -> Result<SignedOrderRequest> {
+    ) -> Result<OrderDraft<'_>> {
         let seed = generate_seed();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -703,42 +768,55 @@ impl OrderBuilder {
         };
 
         let domain = self.exchange.domain(chain_id, neg_risk)?;
-        let signature = self.sign_message(order, &domain, chain_id)?;
-
-        Ok(SignedOrderRequest {
-            salt: seed,
-            maker: self.funder_checksum.clone(),
-            signer: signer_checksum,
-            token_id,
-            maker_amount: maker_amount.to_string(),
-            taker_amount: taker_amount.to_string(),
-            expiration: expiration.to_string(),
-            side: side.as_str().to_string(),
-            signature_type: self.sig_type as u8,
-            timestamp: timestamp.to_string(),
-            metadata,
-            builder,
-            signature,
+        Ok(OrderDraft {
+            builder: self,
+            domain: std::borrow::Cow::Owned(domain),
+            chain_id,
+            message: order,
+            request: SignedOrderRequest {
+                salt: seed,
+                maker: self.funder_checksum.clone(),
+                signer: signer_checksum,
+                token_id,
+                maker_amount: maker_amount.to_string(),
+                taker_amount: taker_amount.to_string(),
+                expiration: expiration.to_string(),
+                side: side.as_str().to_string(),
+                signature_type: self.sig_type as u8,
+                timestamp: timestamp.to_string(),
+                metadata,
+                builder,
+                signature: String::new(),
+            },
         })
     }
 }
 
 impl OrderBuilder {
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.signer, OrderSigner::External(_))
+    }
+
     fn sign_message(
         &self,
         order: SignedOrderMessage,
         domain: &PreparedOrderDomain,
         chain_id: u64,
     ) -> Result<String> {
+        let OrderSigner::Local(signer) = &self.signer else {
+            return Err(PolyfillError::auth(
+                "External signers require the async order methods",
+            ));
+        };
         match self.sig_type {
             SigType::Poly1271 => sign_poly1271_order_message_with_domain(
-                &self.signer,
+                signer.as_ref(),
                 order,
                 domain,
                 self.funder,
                 chain_id,
             ),
-            _ => sign_order_message_with_domain(&self.signer, order, domain),
+            _ => sign_order_message_with_domain(signer.as_ref(), order, domain),
         }
     }
 
@@ -855,12 +933,40 @@ impl PreparedOrderPath {
         size: Decimal,
         expiration: Option<u64>,
     ) -> Result<SignedOrderRequest> {
+        self.limit_draft(side, price, size, expiration)?
+            .sign_local()
+    }
+
+    /// Sign with the configured local or asynchronous Alloy signer.
+    /// A change to the prepared rules during signing invalidates the result.
+    pub async fn create_limit_order_async(
+        &self,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+        expiration: Option<u64>,
+    ) -> Result<SignedOrderRequest> {
+        let signed = self
+            .limit_draft(side, price, size, expiration)?
+            .sign()
+            .await?;
+        self.validate(price)?;
+        Ok(signed)
+    }
+
+    fn limit_draft(
+        &self,
+        side: Side,
+        price: Decimal,
+        size: Decimal,
+        expiration: Option<u64>,
+    ) -> Result<OrderDraft<'_>> {
         self.validate(price)?;
         let (maker_amount, taker_amount) =
             self.builder
                 .get_order_amounts(side, size, price, &self.round_config)?;
 
-        self.build_signed_order(side, maker_amount, taker_amount, expiration.unwrap_or(0))
+        self.order_draft(side, maker_amount, taker_amount, expiration.unwrap_or(0))
     }
 
     /// Create and sign a market order using the cached market/token context.
@@ -873,6 +979,34 @@ impl PreparedOrderPath {
         price: Decimal,
         order_type: OrderType,
     ) -> Result<SignedOrderRequest> {
+        self.market_draft(side, amount, price, order_type)?
+            .sign_local()
+    }
+
+    /// Sign with the configured local or asynchronous Alloy signer.
+    /// A change to the prepared rules during signing invalidates the result.
+    pub async fn create_market_order_async(
+        &self,
+        side: Side,
+        amount: Decimal,
+        price: Decimal,
+        order_type: OrderType,
+    ) -> Result<SignedOrderRequest> {
+        let signed = self
+            .market_draft(side, amount, price, order_type)?
+            .sign()
+            .await?;
+        self.validate(price)?;
+        Ok(signed)
+    }
+
+    fn market_draft(
+        &self,
+        side: Side,
+        amount: Decimal,
+        price: Decimal,
+        order_type: OrderType,
+    ) -> Result<OrderDraft<'_>> {
         if !matches!(order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -888,16 +1022,16 @@ impl PreparedOrderPath {
             Decimal::ZERO,
         )?;
 
-        self.build_signed_order(side, maker_amount, taker_amount, 0)
+        self.order_draft(side, maker_amount, taker_amount, 0)
     }
 
-    fn build_signed_order(
+    fn order_draft(
         &self,
         side: Side,
         maker_amount: U256,
         taker_amount: U256,
         expiration: u64,
-    ) -> Result<SignedOrderRequest> {
+    ) -> Result<OrderDraft<'_>> {
         let seed = generate_seed();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -920,24 +1054,26 @@ impl PreparedOrderPath {
             builder: self.builder_bytes,
         };
 
-        let signature = self
-            .builder
-            .sign_message(order, &self.domain, self.chain_id)?;
-
-        Ok(SignedOrderRequest {
-            salt: seed,
-            maker: self.builder.funder_checksum.clone(),
-            signer: signer_checksum,
-            token_id: self.token_id.clone(),
-            maker_amount: maker_amount.to_string(),
-            taker_amount: taker_amount.to_string(),
-            expiration: expiration.to_string(),
-            side: side.as_str().to_string(),
-            signature_type: self.builder.sig_type as u8,
-            timestamp: timestamp.to_string(),
-            metadata: self.metadata.clone(),
-            builder: self.builder_code.clone(),
-            signature,
+        Ok(OrderDraft {
+            builder: &self.builder,
+            domain: std::borrow::Cow::Borrowed(&self.domain),
+            chain_id: self.chain_id,
+            message: order,
+            request: SignedOrderRequest {
+                salt: seed,
+                maker: self.builder.funder_checksum.clone(),
+                signer: signer_checksum,
+                token_id: self.token_id.clone(),
+                maker_amount: maker_amount.to_string(),
+                taker_amount: taker_amount.to_string(),
+                expiration: expiration.to_string(),
+                side: side.as_str().to_string(),
+                signature_type: self.builder.sig_type as u8,
+                timestamp: timestamp.to_string(),
+                metadata: self.metadata.clone(),
+                builder: self.builder_code.clone(),
+                signature: String::new(),
+            },
         })
     }
 }
