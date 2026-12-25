@@ -24,7 +24,7 @@ build_example portable official-client-benchmark
 build_example native official-client-benchmark,native-signing
 for run in portable native native portable portable native
 do
-    "$work/$run" >> "$samples"
+    "$work/$run" "$@" >> "$samples"
 done
 cat "$samples"
 python3 - "$samples" >&2 <<'PY'

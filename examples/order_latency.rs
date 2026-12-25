@@ -1,6 +1,7 @@
 //! Local benchmark using dummy credentials and a loopback-only mock exchange.
-//! Run both signers with `bash scripts/benchmark_orders.sh`.
-use polyfill_rs::{ApiCredentials, ClientConfig, ClobClient, Side};
+//! Run both signers with `bash scripts/benchmark_orders.sh`. Append `--matrix`
+//! to measure prepared and cached orders for both exchanges with full-size IDs.
+use polyfill_rs::{ApiCredentials, ClientConfig, ClobClient, Exchange, OrderArgs, Side};
 use rust_decimal_macros::dec;
 use std::{
     sync::{Arc, Mutex},
@@ -11,7 +12,8 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
-const TOKEN: &str = "123";
+const FULL_ID: &str =
+    "88931920255225360704564730313838171857837118715172603866514937874856280153778";
 
 #[derive(Default, Debug)]
 struct Log {
@@ -177,27 +179,61 @@ use std::hint::black_box;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Res<()> {
+    let mut args = std::env::args().skip(1);
+    match (args.next().as_deref(), args.next()) {
+        (None, None) => run(Exchange::V2, false, "123", "").await,
+        (Some("--matrix"), None) => {
+            for (exchange, cached, label) in [
+                (Exchange::V2, false, "v2-prepared-"),
+                (Exchange::V2, true, "v2-cached-"),
+                (Exchange::V3, false, "v3-prepared-"),
+                (Exchange::V3, true, "v3-cached-"),
+            ] {
+                run(exchange, cached, FULL_ID, label).await?;
+            }
+            Ok(())
+        },
+        _ => Err("usage: order_latency [--matrix]".into()),
+    }
+}
+
+async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()> {
     let (client, official, signer, trace) = fixture().await;
-    let token = U256::from(123u64);
-    let path = client.prepare_order_path(TOKEN, None, None, None).await?;
+    let client = client.for_exchange(exchange);
+    let token = U256::from_str(id)?;
     let price = dec!(0.5);
     let size = dec!(5);
+    let args = OrderArgs::new(id, price, size, Side::BUY);
+    let path = if cached {
+        None
+    } else {
+        Some(client.prepare_order_path(id, None, None, None).await?)
+    };
+    let polyfill = || async {
+        match &path {
+            Some(path) => path.create_limit_order(Side::BUY, price, size, None),
+            None => client.create_order(&args, None).await,
+        }
+    };
     let order = || {
-        official
-            .limit_order()
-            .token_id(token)
-            .price(price)
-            .size(size)
-            .side(OfficialSide::Buy)
-            .order_type(OfficialOrderType::GTC)
-            .post_only(false)
-            .build()
+        let builder = official.limit_order();
+        match exchange {
+            Exchange::V2 => builder.token_id(token),
+            Exchange::V3 => builder.position_id(token),
+        }
+        .price(price)
+        .size(size)
+        .side(OfficialSide::Buy)
+        .order_type(OfficialOrderType::GTC)
+        .post_only(false)
+        .build()
     };
     for _ in 0..128 {
-        let order_result = path.create_limit_order(Side::BUY, price, size, None)?;
+        let order_result = polyfill().await?;
         let mut unsigned = order().await?;
-        let OrderPayload::V2(ref mut msg) = unsigned.payload else {
-            panic!("expected Exchange V2")
+        let msg = match (exchange, &mut unsigned.payload) {
+            (Exchange::V2, OrderPayload::V2(msg)) | (Exchange::V3, OrderPayload::V3(msg)) => msg,
+            _ => panic!("unexpected exchange version"),
         };
         msg.order.salt = U256::from(order_result.salt);
         msg.order.timestamp = U256::from_str(&order_result.timestamp)?;
@@ -217,17 +253,28 @@ async fn main() -> Res<()> {
         "portable"
     };
     for (case, count) in [("build", 4000), ("loopback", 1200)] {
+        // Refresh outside timed pairs so this measures cache hits even
+        // on a machine that takes longer than the one-second cache lifetime.
+        let mut warmed = Instant::now();
         // Alternate who goes first. Write the CSV after the timed loop.
         let mut results = Vec::with_capacity(count * 2);
         let post = case == "loopback";
         for iteration in 0..count + 120 {
+            if cached
+                && (iteration == 0 || warmed.elapsed() >= std::time::Duration::from_millis(500))
+            {
+                assert!(take(&trace).paths.is_empty());
+                warmed = Instant::now();
+                client.prepare_order_path(id, None, None, None).await?;
+                take(&trace);
+            }
             let mut payloads = [Value::Null, Value::Null];
             for offset in 0..2 {
                 let which = (iteration + offset) % 2;
                 let start = Instant::now();
                 match which {
                     0 => {
-                        let order_result = path.create_limit_order(Side::BUY, price, size, None)?;
+                        let order_result = polyfill().await?;
                         if post {
                             assert!(client.post_order(order_result, None).await?.success)
                         } else {
@@ -263,7 +310,7 @@ async fn main() -> Res<()> {
         assert!(take(&trace).paths.is_empty());
         for (iteration, which, elapsed) in results {
             let client = if which == 0 { "polyfill" } else { "official" };
-            println!("{backend},{case},{iteration},{client},{elapsed}");
+            println!("{backend},{label}{case},{iteration},{client},{elapsed}");
         }
     }
     Ok(())
