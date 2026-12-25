@@ -1528,7 +1528,7 @@ impl ClobClient {
     ///
     /// This retrieves all open orders for the authenticated user. You can filter by:
     /// - Order ID (exact match)
-    /// - Asset/Token ID (all orders for a specific token)
+    /// - Asset/Token ID (requires a market ID)
     /// - Market ID (all orders for a specific market)
     ///
     /// The response includes order status, fill information, and timestamps.
@@ -1537,6 +1537,13 @@ impl ClobClient {
         params: Option<&crate::types::OpenOrderParams>,
         next_cursor: Option<&str>,
     ) -> Result<Vec<crate::types::OpenOrder>> {
+        if params.is_some_and(|p| {
+            p.asset_id.is_some() && p.market.as_deref().is_none_or(|m| m.trim().is_empty())
+        }) {
+            return Err(PolyfillError::validation(
+                "market is required when filtering orders by asset_id",
+            ));
+        }
         let signer = self
             .signer
             .as_ref()
@@ -4575,6 +4582,40 @@ mod tests {
             Some(&"already filled".to_string())
         );
         assert_eq!(cancel_all.canceled, vec!["order-9".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn open_order_asset_filter_requires_a_market() {
+        let mut server = Server::new_async().await;
+        let mock = server
+            .mock("GET", "/data/orders")
+            .match_query(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("asset_id".into(), "123".into()),
+                Matcher::UrlEncoded("market".into(), "m".into()),
+            ]))
+            .with_body(r#"{"data":[],"next_cursor":"LTE="}"#)
+            .create_async()
+            .await;
+        let client = create_test_client_with_l2_auth(&server.url());
+        let mut params = crate::types::OpenOrderParams {
+            id: None,
+            asset_id: Some("123".into()),
+            market: None,
+        };
+        for market in [None, Some(" ".into())] {
+            params.market = market;
+            assert!(matches!(
+                client.get_orders(Some(&params), None).await,
+                Err(PolyfillError::Validation { .. })
+            ));
+        }
+        params.market = Some("m".into());
+        assert!(client
+            .get_orders(Some(&params), None)
+            .await
+            .unwrap()
+            .is_empty());
+        mock.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

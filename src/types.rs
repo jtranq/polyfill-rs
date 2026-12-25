@@ -1341,6 +1341,9 @@ pub struct TradeMessage {
         deserialize_with = "crate::decode::deserializers::optional_number_from_string"
     )]
     pub matchtime: Option<u64>,
+    /// Exact Unix microseconds of the fill, when reported. Settlement updates use a separate clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_time_micro: Option<String>,
     #[serde(
         default,
         deserialize_with = "crate::decode::deserializers::optional_number_from_string"
