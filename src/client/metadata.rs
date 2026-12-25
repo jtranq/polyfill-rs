@@ -166,6 +166,17 @@ impl<T: Clone + PartialEq> Cache<T> {
         ttl: Duration,
         fetch: impl Future<Output = Result<T>>,
     ) -> Result<Snapshot<T>> {
+        self.lookup(origin, key, ttl, false, fetch).await
+    }
+
+    async fn lookup(
+        &self,
+        origin: &str,
+        key: &str,
+        ttl: Duration,
+        background: bool,
+        fetch: impl Future<Output = Result<T>>,
+    ) -> Result<Snapshot<T>> {
         let lookup = {
             let mut entries = self.0.lock();
             if !entries
@@ -196,7 +207,7 @@ impl<T: Clone + PartialEq> Cache<T> {
             let entry = entries
                 .get_mut(key)
                 .expect("entry was just inserted or found");
-            if !ttl.is_zero() {
+            if !background && !ttl.is_zero() {
                 entry.last_used = Some(Instant::now());
             }
             let pending = entry.pending.upgrade();
@@ -212,7 +223,7 @@ impl<T: Clone + PartialEq> Cache<T> {
                     }
                 }
             }
-            pending.unwrap_or_else(|| entry.begin(false))
+            pending.unwrap_or_else(|| entry.begin(background))
         };
         self.resolve(key, lookup, fetch).await
     }
@@ -245,15 +256,9 @@ impl<T: Clone + PartialEq> Cache<T> {
         };
         // An expired foreground reader may join us. Do not let it consume a
         // response that has already outlived its own cache lifetime.
-        let started = Instant::now();
-        self.resolve(key, lookup, async {
-            match tokio::time::timeout(ttl, fetch).await {
-                Ok(result) if started.elapsed() < ttl => result,
-                _ => Err(PolyfillError::timeout(ttl, "background metadata refresh")),
-            }
-        })
-        .await
-        .map(|_| ())
+        self.resolve(key, lookup, timed_refresh(ttl, fetch))
+            .await
+            .map(|_| ())
     }
 
     async fn resolve(
@@ -306,6 +311,14 @@ impl<T: Clone + PartialEq> Cache<T> {
     }
 }
 
+async fn timed_refresh<T>(ttl: Duration, fetch: impl Future<Output = Result<T>>) -> Result<T> {
+    let started = Instant::now();
+    match tokio::time::timeout(ttl, fetch).await {
+        Ok(result) if started.elapsed() < ttl => result,
+        _ => Err(PolyfillError::timeout(ttl, "background metadata refresh")),
+    }
+}
+
 impl super::ClobClient {
     /// Keep tick sizes and risk flags warm for tokens used by limit orders
     /// within the last cache lifetime. Run once per client in a Tokio task or
@@ -316,17 +329,83 @@ impl super::ClobClient {
     /// Requests start up to this far ahead of expiry. On failure the affected
     /// entry and prepared paths are invalidated. No read extends the deadline.
     pub async fn run_metadata_refresh(&self, refresh_ahead: Duration) -> Result<()> {
-        if refresh_ahead.is_zero() || refresh_ahead > self.order_metadata_ttl / 2 {
-            return Err(PolyfillError::validation(
-                "Refresh lead time must be positive and at most half the metadata lifetime",
-            ));
-        }
-        let mut timer = tokio::time::interval((refresh_ahead / 2).max(Duration::from_millis(1)));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut timer = self.refresh_timer(refresh_ahead)?;
         loop {
             timer.tick().await;
             self.refresh_active_metadata(refresh_ahead).await;
         }
+    }
+
+    fn refresh_timer(&self, ahead: Duration) -> Result<tokio::time::Interval> {
+        if ahead.is_zero() || ahead > self.order_metadata_ttl / 2 {
+            return Err(PolyfillError::validation(
+                "Refresh lead time must be positive and at most half the metadata lifetime",
+            ));
+        }
+        let mut timer = tokio::time::interval((ahead / 2).max(Duration::from_millis(1)));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Ok(timer)
+    }
+
+    /// Prime and keep a fixed set of outcomes warm even between bursts of orders.
+    /// Poll alongside your strategy. The first pass starts immediately. Drop
+    /// the future to stop or change the set. An error stops the worker and is
+    /// returned to the caller. Expired metadata never becomes a cache hit.
+    ///
+    /// Allow enough lead time for a full pass at four outcomes in flight.
+    /// V3 only fetches tick sizes. No worker starts automatically.
+    pub async fn run_token_metadata_refresh(
+        &self,
+        tokens: &[String],
+        ahead: Duration,
+    ) -> Result<()> {
+        let mut timer = self.refresh_timer(ahead)?;
+        let keys: std::collections::HashSet<_> = tokens.iter().map(String::as_str).collect();
+        if keys.is_empty() || keys.len() > CAPACITY || keys.iter().any(|id| id.trim().is_empty()) {
+            return Err(PolyfillError::validation(
+                "Provide between 1 and 1024 distinct nonempty outcome IDs",
+            ));
+        }
+        loop {
+            timer.tick().await;
+            let mut pending = FuturesUnordered::new();
+            for key in &keys {
+                pending.push(self.warm_token(key, ahead));
+                if pending.len() == 4 {
+                    pending.next().await.unwrap()?;
+                }
+            }
+            while let Some(result) = pending.next().await {
+                result?;
+            }
+        }
+    }
+
+    async fn warm_token(&self, key: &str, ahead: Duration) -> Result<()> {
+        let ttl = self.order_metadata_ttl;
+        // Start a speculative lookup early without shortening the lifetime
+        // seen by foreground orders or advancing the last trade time.
+        let age = ttl - ahead;
+        let tick = self.order_metadata.ticks.lookup(
+            &self.base_url,
+            key,
+            age,
+            true,
+            timed_refresh(ttl, self.fetch_tick_size(key)),
+        );
+        if self.exchange == crate::Exchange::V3 {
+            tick.await?;
+        } else {
+            let risk = self.order_metadata.risks.lookup(
+                &self.base_url,
+                key,
+                age,
+                true,
+                timed_refresh(ttl, self.fetch_neg_risk(key)),
+            );
+            tokio::try_join!(tick, risk)?;
+        }
+        Ok(())
     }
 
     async fn refresh_active_metadata(&self, ahead: Duration) {
@@ -581,6 +660,64 @@ mod tests {
         risk.assert_async().await;
         assert!(client.run_metadata_refresh(Duration::ZERO).await.is_err());
         assert!(client.run_metadata_refresh(TTL).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn watched_tokens_stay_warm_while_idle_and_respect_invalidation() {
+        let mut server = mockito::Server::new_async().await;
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .expect(4)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .expect(3)
+            .create_async()
+            .await;
+        let client = ClobClient::new(&server.url());
+        client.warm_token("123", AHEAD).await.unwrap();
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(TTL - AHEAD).await;
+            tokio::time::resume();
+            client.warm_token("123", AHEAD).await.unwrap();
+        }
+        let options = client
+            .get_filled_order_options("123", None, TTL)
+            .await
+            .unwrap();
+        client.invalidate_order_metadata("123");
+        assert!(options.tick.value().is_err());
+        client
+            .for_exchange(crate::Exchange::V3)
+            .warm_token("123", AHEAD)
+            .await
+            .unwrap();
+        tick.assert_async().await;
+        risk.assert_async().await;
+        assert!(client.run_token_metadata_refresh(&[], AHEAD).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn watched_token_worker_propagates_refresh_errors() {
+        let mut server = mockito::Server::new_async().await;
+        let tick = server
+            .mock("GET", "/tick-size?token_id=1")
+            .with_status(500)
+            .expect(1)
+            .create_async()
+            .await;
+        let client = ClobClient::new(&server.url()).for_exchange(crate::Exchange::V3);
+        let task = tokio::spawn(async move {
+            client
+                .run_token_metadata_refresh(&["1".into(), "1".into()], AHEAD)
+                .await
+        });
+        assert!(task.await.unwrap().is_err());
+        tick.assert_async().await;
     }
 
     #[tokio::test]
