@@ -133,15 +133,47 @@ async fn verify_http(c: &ClobClient) -> u64 {
     after
 }
 
+#[cfg(feature = "stream")]
+async fn verify_user_stream(
+    mut events: futures::stream::BoxStream<'_, polyfill_rs::Result<polyfill_rs::AccountEvent>>,
+) -> polyfill_rs::Result<()> {
+    use futures::TryStreamExt;
+    use polyfill_rs::AccountEvent;
+
+    if !matches!(events.try_next().await?, Some(AccountEvent::Reconciled(_))) {
+        return Err(PolyfillError::validation("No initial account snapshot"));
+    }
+
+    // Reconciliation can finish before the server reads the subscription.
+    // A quiet account emits no orders or trades. Keep polling the same socket
+    // past its 30-second PONG deadline with retries disabled. A silent peer
+    // must fail that deadline before this observation window can finish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(event) = tokio::time::timeout_at(deadline, events.try_next()).await else {
+            break;
+        };
+        match event? {
+            Some(AccountEvent::Retrying { error, .. }) => return Err(error),
+            Some(AccountEvent::Reconciled(_)) | None => {
+                return Err(PolyfillError::validation(
+                    "User socket did not stay connected",
+                ));
+            },
+            Some(AccountEvent::Order(_) | AccountEvent::Trade(_) | AccountEvent::Closed(_)) => {},
+        }
+    }
+    Ok(())
+}
+
 async fn verify(c: &ClobClient) {
     #[cfg(not(feature = "stream"))]
     verify_http(c).await;
     #[cfg(feature = "stream")]
     {
-        use futures::TryStreamExt;
-        use polyfill_rs::{AccountEvent, ReconnectConfig};
+        use polyfill_rs::ReconnectConfig;
         let after = verify_http(c).await;
-        let mut events = checked(
+        let events = checked(
             "User channel",
             c.reconnecting_account(
                 after,
@@ -151,11 +183,7 @@ async fn verify(c: &ClobClient) {
                 },
             ),
         );
-        let event = checked("Account snapshot", events.try_next().await);
-        assert!(
-            matches!(event, Some(AccountEvent::Reconciled(_))),
-            "No initial account snapshot"
-        );
+        checked("User channel", verify_user_stream(events).await);
     }
 }
 
@@ -228,4 +256,52 @@ async fn account_probe_uses_signed_gets_with_existing_credentials() {
 #[should_panic(expected = "Trades returned HTTP 503")]
 fn non_auth_errors_also_fail_the_probe() {
     checked::<()>("Trades", Err(PolyfillError::api(503, "unavailable")));
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn snapshot_does_not_hide_a_delayed_socket_rejection() {
+    use futures::{stream, StreamExt};
+    use polyfill_rs::AccountEvent;
+
+    let snapshot = stream::once(async { Ok(AccountEvent::Reconciled(Default::default())) });
+    let rejection = stream::once(async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        Err(PolyfillError::auth("Rejected subscription"))
+    });
+    let result = verify_user_stream(snapshot.chain(rejection).boxed()).await;
+    assert!(matches!(result, Err(PolyfillError::Auth { .. })));
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn missing_pong_or_early_close_fails_the_probe() {
+    use futures::{stream, StreamExt};
+    use polyfill_rs::AccountEvent;
+    let snapshot = || stream::once(async { Ok(AccountEvent::Reconciled(Default::default())) });
+    assert!(verify_user_stream(snapshot().boxed()).await.is_err());
+
+    let silent_peer = stream::once(async {
+        let deadline = Duration::from_secs(30);
+        tokio::time::sleep(deadline).await;
+        Err(PolyfillError::timeout(deadline, "user PONG"))
+    });
+    let result = verify_user_stream(snapshot().chain(silent_peer).boxed()).await;
+    assert!(matches!(result, Err(PolyfillError::Timeout { .. })));
+}
+
+#[cfg(feature = "stream")]
+#[tokio::test(start_paused = true)]
+async fn healthy_idle_account_needs_no_fills_to_finish_the_probe() {
+    use futures::{stream, StreamExt};
+    use polyfill_rs::AccountEvent;
+    let snapshot = stream::once(async { Ok(AccountEvent::Reconciled(Default::default())) });
+    // The account stream consumes heartbeats internally.
+    let quiet = snapshot.chain(stream::pending()).boxed();
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(40), verify_user_stream(quiet))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(start.elapsed() > Duration::from_secs(30));
 }
