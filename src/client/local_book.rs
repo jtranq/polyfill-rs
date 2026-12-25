@@ -127,9 +127,12 @@ impl ClobClient {
         let price = quote()?;
         self.sign_market_order(order, None, inputs, price, || {
             // Never hold a book lock over a fee request or cryptographic signing.
-            if args.side == Side::BUY && args.user_usdc_balance.is_some() && quote()? != price {
+            if (self.order_builder()?.is_external()
+                || (args.side == Side::BUY && args.user_usdc_balance.is_some()))
+                && quote()? != price
+            {
                 return Err(PolyfillError::validation(
-                    "Execution price changed during fee lookup",
+                    "Execution price changed during order preparation",
                 ));
             }
             path.inputs.value().map(|_| ())

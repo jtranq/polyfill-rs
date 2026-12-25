@@ -12,7 +12,7 @@ use metadata::{Cache, Snapshot, TokenCache};
 use std::sync::Arc;
 
 use crate::auth::{
-    create_l1_headers, create_l2_headers, create_l2_headers_with_body_bytes, PreparedApiCredentials,
+    create_l2_headers, create_l2_headers_with_body_bytes, ClientSigner, PreparedApiCredentials,
 };
 use crate::errors::{PolyfillError, Result};
 use crate::http_config::{create_colocated_client, create_internet_client, prewarm_connections};
@@ -125,7 +125,7 @@ pub struct ClobClient {
     chain_id: u64,
     exchange: Exchange,
     heartbeat_sender: Arc<tokio::sync::Mutex<()>>,
-    signer: Option<PrivateKeySigner>,
+    signer: Option<ClientSigner>,
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
     order_builder: Option<crate::orders::OrderBuilder>,
@@ -146,7 +146,7 @@ struct ResolvedOptions {
 
 #[derive(Default)]
 struct ClientAuthConfig {
-    signer: Option<PrivateKeySigner>,
+    signer: Option<ClientSigner>,
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
     sig_type: Option<crate::orders::SigType>,
@@ -280,10 +280,9 @@ impl ClobClient {
             ),
         ));
 
-        let order_builder = auth
-            .signer
-            .clone()
-            .map(|signer| crate::orders::OrderBuilder::new(signer, auth.sig_type, auth.funder));
+        let order_builder = auth.signer.clone().map(|signer| {
+            crate::orders::OrderBuilder::from_client_signer(signer, auth.sig_type, auth.funder)
+        });
 
         Self {
             http_client,
@@ -338,6 +337,26 @@ impl ClobClient {
             None => None,
         };
 
+        Self::with_signer_config(config, signer.map(ClientSigner::Local))
+    }
+
+    /// Use an Alloy signer such as a remote KMS signer for L1 authentication and orders.
+    /// Leave `config.private_key` unset. Supply L2 credentials or derive them as usual.
+    /// The signer must sign a precomputed EIP-712 digest without a message prefix.
+    pub fn from_signer<S>(config: ClientConfig, signer: S) -> Result<Self>
+    where
+        S: alloy_signer::Signer + Send + Sync + 'static,
+    {
+        if config.private_key.is_some() {
+            return Err(PolyfillError::config("Specify only one signing source"));
+        }
+        if signer.chain_id().is_some_and(|id| id != config.chain) {
+            return Err(PolyfillError::config("Signer and client chains differ"));
+        }
+        Self::with_signer_config(config, Some(ClientSigner::External(Arc::new(signer))))
+    }
+
+    fn with_signer_config(config: ClientConfig, signer: Option<ClientSigner>) -> Result<Self> {
         let sig_type = config
             .signature_type
             .map(crate::orders::sig_type_from_u8)
@@ -792,7 +811,7 @@ impl ClobClient {
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
 
-        let headers = create_l1_headers(signer, nonce)?;
+        let headers = signer.l1_headers(self.chain_id, nonce).await?;
         let req =
             self.create_request_with_headers(Method::POST, "/auth/api-key", headers.into_iter());
 
@@ -809,7 +828,7 @@ impl ClobClient {
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("Signer not set"))?;
 
-        let headers = create_l1_headers(signer, nonce)?;
+        let headers = signer.l1_headers(self.chain_id, nonce).await?;
         let req = self.create_request_with_headers(
             Method::GET,
             "/auth/derive-api-key",
@@ -1096,16 +1115,23 @@ impl ClobClient {
     ) -> Result<SignedOrderRequest> {
         let order_builder = self.order_builder()?;
 
-        let create_order_options = self
+        let rules = self
             .get_filled_order_options(&order_args.token_id, options, self.order_metadata_ttl)
-            .await?
-            .options;
+            .await?;
         let mut order_args = order_args.clone();
         if order_args.builder_code.is_none() {
             order_args.builder_code = self.builder_code.clone();
         }
 
-        order_builder.create_order(self.chain_id, &order_args, &create_order_options)
+        let order = order_builder
+            .limit_draft(self.chain_id, &order_args, &rules.options)?
+            .sign()
+            .await?;
+        rules.tick.value()?;
+        if let Some(risk) = &rules.risk {
+            risk.value()?;
+        }
+        Ok(order)
     }
 
     /// Create a market order using the book snapshot for prices, tick size and
@@ -1167,7 +1193,7 @@ impl ClobClient {
         options: Option<&CreateOrderOptions>,
         book: &MarketInputs,
         market_price: Decimal,
-        recheck: impl FnOnce() -> Result<()>,
+        recheck: impl Fn() -> Result<()>,
     ) -> Result<SignedOrderRequest> {
         let options = options.copied().unwrap_or_default();
         let create_order_options = CreateOrderOptions {
@@ -1221,13 +1247,19 @@ impl ClobClient {
         }
 
         recheck()?;
-        self.order_builder()?.create_market_order_with_min_size(
+        let builder = self.order_builder()?;
+        let draft = builder.create_market_order_with_min_size(
             self.chain_id,
             &order_args,
             price,
             &create_order_options,
             book.min_order_size,
-        )
+        )?;
+        let signed = draft.sign().await?;
+        if builder.is_external() {
+            recheck()?;
+        }
+        Ok(signed)
     }
 
     fn order_payload(
@@ -1379,7 +1411,7 @@ impl ClobClient {
         Ok(responses)
     }
 
-    /// Sign a limit order locally and submit it with one POST.
+    /// Sign a limit order with the prepared account and submit it with one POST.
     ///
     /// The path fixes the token, builder code and metadata. The signing account
     /// and chain must match this client. Price bounds use the prepared tick size.
@@ -1397,7 +1429,9 @@ impl ClobClient {
                 "Prepared order path belongs to a different account, chain or exchange",
             ));
         }
-        let order = path.create_limit_order(side, price, size, expiration)?;
+        let order = path
+            .create_limit_order_async(side, price, size, expiration)
+            .await?;
         self.post_order(order, post_options).await
     }
 
@@ -2630,6 +2664,7 @@ pub type PolyfillClient = ClobClient;
 #[cfg(test)]
 mod tests {
     mod exchange;
+    mod external;
     mod local_book;
     mod restrictions;
     use super::{ClobClient, OrderArgs as ClientOrderArgs};

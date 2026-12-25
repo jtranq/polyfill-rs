@@ -95,6 +95,77 @@ impl HmacApiCredentials for PreparedApiCredentials {
     }
 }
 
+pub(crate) type ExternalSigner = Arc<dyn alloy_signer::Signer + Send + Sync>;
+
+#[derive(Clone)]
+pub(crate) enum ClientSigner {
+    Local(PrivateKeySigner),
+    External(ExternalSigner),
+}
+
+// HMAC requests need the account address, never the wallet's private key.
+pub trait L2Address {
+    fn l2_address(&self) -> Address;
+}
+
+impl L2Address for PrivateKeySigner {
+    fn l2_address(&self) -> Address {
+        self.address()
+    }
+}
+
+impl L2Address for ClientSigner {
+    fn l2_address(&self) -> Address {
+        self.address()
+    }
+}
+
+impl ClientSigner {
+    pub(crate) fn address(&self) -> Address {
+        match self {
+            Self::Local(s) => s.address(),
+            Self::External(s) => s.address(),
+        }
+    }
+
+    pub(crate) async fn l1_headers(&self, chain: u64, nonce: Option<U256>) -> Result<Headers> {
+        let signer = match self {
+            Self::Local(local) => return create_l1_headers(local, nonce),
+            Self::External(signer) => signer,
+        };
+        let timestamp = get_current_unix_time_secs().to_string();
+        let nonce = nonce.unwrap_or_default();
+        let address = signer.address();
+        let (message, domain) = auth_payload(address, timestamp.clone(), nonce, chain);
+        let signature = external_signature(signer, &message, &domain, address).await?;
+        Ok(HashMap::from([
+            (POLY_ADDR_HEADER, encode_prefixed(address.as_slice())),
+            (POLY_SIG_HEADER, encode_prefixed(signature.as_bytes())),
+            (POLY_TS_HEADER, timestamp),
+            (POLY_NONCE_HEADER, nonce.to_string()),
+        ]))
+    }
+}
+
+async fn external_signature(
+    signer: &ExternalSigner,
+    message: &(impl SolStruct + Sync),
+    domain: &Eip712Domain,
+    expected: Address,
+) -> Result<alloy_primitives::Signature> {
+    let digest = message.eip712_signing_hash(domain);
+    let signature = signer
+        .sign_hash(&digest)
+        .await
+        .map_err(|e| PolyfillError::crypto(format!("External signer failed: {e}")))?;
+    if signature.recover_address_from_prehash(&digest).ok() != Some(expected) {
+        return Err(PolyfillError::crypto(
+            "External signature does not match the configured account",
+        ));
+    }
+    Ok(signature)
+}
+
 // EIP-712 struct for CLOB authentication
 sol! {
     struct ClobAuth {
@@ -187,17 +258,16 @@ pub fn get_current_unix_time_secs() -> u64 {
         .as_secs()
 }
 
-/// Sign CLOB authentication message using EIP-712
-pub fn sign_clob_auth_message(
-    signer: &PrivateKeySigner,
+fn auth_payload(
+    address: Address,
     timestamp: String,
     nonce: U256,
-) -> Result<String> {
+    chain: u64,
+) -> (ClobAuth, Eip712Domain) {
     let message = "This message attests that I control the given wallet".to_string();
-    let polygon = 137;
 
     let auth_struct = ClobAuth {
-        address: signer.address(),
+        address,
         timestamp,
         nonce,
         message,
@@ -206,9 +276,19 @@ pub fn sign_clob_auth_message(
     let domain = eip712_domain!(
         name: "ClobAuthDomain",
         version: "1",
-        chain_id: polygon,
+        chain_id: chain,
     );
 
+    (auth_struct, domain)
+}
+
+/// Sign CLOB authentication message using EIP-712
+pub fn sign_clob_auth_message(
+    signer: &PrivateKeySigner,
+    timestamp: String,
+    nonce: U256,
+) -> Result<String> {
+    let (auth_struct, domain) = auth_payload(signer.address(), timestamp, nonce, 137);
     let signature = signer
         .sign_typed_data_sync(&auth_struct, &domain)
         .map_err(|e| PolyfillError::crypto(format!("EIP-712 signature failed: {}", e)))?;
@@ -257,6 +337,38 @@ pub fn sign_poly1271_order_message_with_domain(
     deposit_wallet: Address,
     chain_id: u64,
 ) -> Result<String> {
+    let envelope = deposit_envelope(order, deposit_wallet, chain_id)?;
+    let inner = signer
+        .sign_typed_data_sync(&envelope, &domain.domain)
+        .map_err(|e| PolyfillError::crypto(format!("POLY_1271 order signature failed: {e}")))?;
+
+    wrap_deposit_signature(inner, &envelope, domain)
+}
+
+pub(crate) async fn sign_external_order(
+    signer: &ExternalSigner,
+    expected: Address,
+    order: SignedOrderMessage,
+    domain: &PreparedOrderDomain,
+    chain_id: u64,
+) -> Result<String> {
+    if order.signature_type == crate::orders::SigType::Poly1271 as u8 {
+        let wallet = order.maker;
+        let envelope = deposit_envelope(order, wallet, chain_id)?;
+        let inner = external_signature(signer, &envelope, &domain.domain, expected).await?;
+        wrap_deposit_signature(inner, &envelope, domain)
+    } else {
+        let signature =
+            external_signature(signer, &order_sol(order), &domain.domain, expected).await?;
+        Ok(encode_prefixed(signature.as_bytes()))
+    }
+}
+
+fn deposit_envelope(
+    order: SignedOrderMessage,
+    deposit_wallet: Address,
+    chain_id: u64,
+) -> Result<TypedDataSign> {
     if order.maker != deposit_wallet || order.signer != deposit_wallet {
         return Err(PolyfillError::validation(
             "POLY_1271 orders require maker and signer to equal the deposit wallet",
@@ -264,8 +376,6 @@ pub fn sign_poly1271_order_message_with_domain(
     }
 
     let order = order_sol(order);
-    let app_domain_separator = domain.domain.hash_struct();
-    let contents_hash = order.eip712_hash_struct();
     let envelope = TypedDataSign {
         contents: order,
         name: DEPOSIT_WALLET_NAME.to_string(),
@@ -275,10 +385,16 @@ pub fn sign_poly1271_order_message_with_domain(
         salt: ERC7739_TYPED_DATA_SIGN_SALT,
     };
 
-    let inner = signer
-        .sign_typed_data_sync(&envelope, &domain.domain)
-        .map_err(|e| PolyfillError::crypto(format!("POLY_1271 order signature failed: {e}")))?;
+    Ok(envelope)
+}
 
+fn wrap_deposit_signature(
+    inner: alloy_primitives::Signature,
+    envelope: &TypedDataSign,
+    domain: &PreparedOrderDomain,
+) -> Result<String> {
+    let app_domain_separator = domain.domain.hash_struct();
+    let contents_hash = envelope.contents.eip712_hash_struct();
     let type_bytes = ORDER_TYPE_STRING.as_bytes();
     let type_len: u16 = type_bytes
         .len()
@@ -405,7 +521,7 @@ pub fn create_l1_headers(signer: &PrivateKeySigner, nonce: Option<U256>) -> Resu
 /// Assembles authentication header set with computed signature digest
 /// to satisfy bilateral verification requirements at the protocol layer.
 pub fn create_l2_headers<T>(
-    signer: &PrivateKeySigner,
+    signer: &impl L2Address,
     api_creds: &(impl HmacApiCredentials + ?Sized),
     method: &str,
     req_path: &str,
@@ -415,7 +531,7 @@ where
     T: ?Sized + Serialize,
 {
     // Extract identity from signing authority for header binding
-    let address = encode_prefixed(signer.address().as_slice());
+    let address = encode_prefixed(signer.l2_address().as_slice());
     let timestamp = get_current_unix_time_secs();
 
     // Generate cryptographic authenticator using temporal and message context
@@ -446,13 +562,13 @@ where
 }
 
 pub fn create_l2_headers_with_body_bytes(
-    signer: &PrivateKeySigner,
+    signer: &impl L2Address,
     api_creds: &(impl HmacApiCredentials + ?Sized),
     method: &str,
     req_path: &str,
     body_bytes: Option<&[u8]>,
 ) -> Result<Headers> {
-    let address = encode_prefixed(signer.address().as_slice());
+    let address = encode_prefixed(signer.l2_address().as_slice());
     let timestamp = get_current_unix_time_secs();
     let decoded_secret = api_creds.decoded_secret_bytes()?;
     let hmac_signature =
