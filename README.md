@@ -63,6 +63,8 @@ Use `trader` for limit orders, market orders and prepared paths. It shares conne
 
 If you already have a position ID from [Gamma](https://docs.polymarket.com/market-data/market-details#market-outcomes), use `client.for_exchange(polyfill_rs::Exchange::V3)` and pass the position ID in `token_id`. The wire field is still `tokenId`. Exchange V3 uses one signing contract for all markets and skips the negative risk lookup.
 
+For [position allowances](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations) use `AssetType::CONDITIONAL_V2` and the position ID in `BalanceAllowanceParams::token_id` for both `update_balance_allowance` and `get_balance_allowance`. Use `trader.get_exchange_address()` to find the matching entry in `allowances`.
+
 ## Trading heartbeats
 
 **The first accepted heartbeat enables timeout cancellation for every open order under that API key across markets and processes.** Use one coordinated sender per key. A WebSocket `PING` does not count. See [Polymarket's heartbeat rules](https://docs.polymarket.com/trading/manage-orders#order-heartbeats).

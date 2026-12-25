@@ -151,3 +151,102 @@ fn legacy_markets_use_tokens_and_unknown_versions_fail_closed() {
     );
     assert!(Exchange::from_market_version(Some("v3")).is_err());
 }
+
+#[test]
+fn exchange_address_tracks_the_selected_contract_even_without_a_signer() {
+    let v3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa";
+    for (chain, standard, position) in [
+        (
+            137,
+            Some("0xE111180000d2663C0091e4f400237545B87B996B"),
+            Some(v3),
+        ),
+        (80002, None, Some(v3)),
+        (1, None, None),
+    ] {
+        for private_key in [None, Some("22".repeat(32))] {
+            let client = ClobClient::from_config(ClientConfig {
+                chain,
+                private_key,
+                ..ClientConfig::default()
+            })
+            .unwrap();
+            let trader = client.for_exchange(Exchange::V3);
+            assert_eq!(
+                trader.get_exchange_address().as_deref(),
+                position,
+                "chain {chain}"
+            );
+            assert_eq!(client.get_exchange_address().as_deref(), standard);
+            assert_eq!(
+                trader
+                    .for_exchange(Exchange::V2)
+                    .get_exchange_address()
+                    .as_deref(),
+                standard
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn position_allowance_refresh_and_read_use_the_same_query() {
+    use crate::{AssetType, BalanceAllowanceParams};
+
+    let mut server = Server::new_async().await;
+    let trader = create_test_client_with_l2_auth(&server.url()).for_exchange(Exchange::V3);
+    let id = "616566372978807995173098787746679110717526467699816444108597419204266688512";
+    let params = || BalanceAllowanceParams {
+        asset_type: Some(AssetType::CONDITIONAL_V2),
+        token_id: Some(id.to_owned()),
+        signature_type: None,
+    };
+    let query = format!("asset_type=CONDITIONAL-V2&token_id={id}&signature_type=0");
+    let update = server
+        .mock("GET", "/balance-allowance/update")
+        .match_query(query.as_str())
+        .with_body("")
+        .create_async()
+        .await;
+    let read = server
+        .mock("GET", "/balance-allowance")
+        .match_query(query.as_str())
+        .with_body(
+            r#"{"balance":"10","allowances":{"0xe3333700cA9d93003F00f0F71f8515005F6c00Aa":"10"}}"#,
+        )
+        .create_async()
+        .await;
+
+    let refreshed = trader
+        .update_balance_allowance(Some(params()))
+        .await
+        .unwrap();
+    assert!(refreshed.is_null());
+    let balance = trader.get_balance_allowance(Some(params())).await.unwrap();
+    assert_eq!(
+        balance["allowances"][trader.get_exchange_address().unwrap()],
+        "10"
+    );
+    update.assert_async().await;
+    read.assert_async().await;
+}
+
+#[tokio::test]
+async fn token_allowance_refresh_preserves_json_responses() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url());
+    let update = server
+        .mock("GET", "/balance-allowance/update")
+        .match_query("asset_type=CONDITIONAL&token_id=123&signature_type=2")
+        .with_body(r#"{"success":true}"#)
+        .create_async()
+        .await;
+    let params = crate::BalanceAllowanceParams {
+        asset_type: Some(crate::AssetType::CONDITIONAL),
+        token_id: Some("123".into()),
+        signature_type: Some(2),
+    };
+    let result = client.update_balance_allowance(Some(params)).await.unwrap();
+    assert_eq!(result, json!({"success":true}));
+    update.assert_async().await;
+}

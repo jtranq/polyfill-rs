@@ -50,20 +50,23 @@ impl Exchange {
 
     /// Prepare the EIP-712 domain. Only Exchange V2 requires `neg_risk`.
     pub fn domain(self, chain_id: u64, neg_risk: Option<bool>) -> Result<PreparedOrderDomain> {
+        let contract = self.address(chain_id, neg_risk)?;
+        Ok(match self {
+            Self::V2 => PreparedOrderDomain::new(chain_id, contract),
+            Self::V3 => PreparedOrderDomain::with_version(chain_id, contract, "3"),
+        })
+    }
+
+    pub(crate) fn address(self, chain_id: u64, neg_risk: Option<bool>) -> Result<Address> {
         match self {
             Self::V2 => {
                 let risk = neg_risk.ok_or_else(|| {
                     PolyfillError::validation("Cannot create order without neg_risk")
                 })?;
-                Ok(PreparedOrderDomain::new(
-                    chain_id,
-                    exchange_address_for(chain_id, risk)?,
-                ))
+                exchange_address_for(chain_id, risk)
             },
-            Self::V3 if matches!(chain_id, 137 | 80002) => Ok(PreparedOrderDomain::with_version(
-                chain_id,
-                alloy_primitives::address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
-                "3",
+            Self::V3 if matches!(chain_id, 137 | 80002) => Ok(alloy_primitives::address!(
+                "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
             )),
             Self::V3 => Err(PolyfillError::config(format!(
                 "No Exchange V3 contract for chain {chain_id}"

@@ -120,6 +120,7 @@ pub struct ClobClient {
     pub http_client: Client,
     pub base_url: String,
     chain_id: u64,
+    exchange: Exchange,
     heartbeat_sender: Arc<tokio::sync::Mutex<()>>,
     signer: Option<PrivateKeySigner>,
     api_creds: Option<PreparedApiCredentials>,
@@ -253,6 +254,7 @@ impl ClobClient {
             http_client,
             base_url: host.to_string(),
             chain_id,
+            exchange: Exchange::V2,
             heartbeat_sender: Default::default(),
             signer: auth.signer,
             api_creds: auth.api_creds,
@@ -281,6 +283,7 @@ impl ClobClient {
     #[must_use]
     pub fn for_exchange(&self, exchange: Exchange) -> Self {
         let mut client = self.clone();
+        client.exchange = exchange;
         client.order_builder = client
             .order_builder
             .map(|builder| builder.with_exchange(exchange));
@@ -441,10 +444,11 @@ impl ClobClient {
         Some(config.conditional_tokens)
     }
 
-    /// Get the exchange contract address for the current chain
+    /// Get the selected exchange contract on this chain. For V2 this returns
+    /// the standard contract since negative risk is determined per market.
     pub fn get_exchange_address(&self) -> Option<String> {
-        let config = crate::orders::get_contract_config(self.chain_id, false)?;
-        Some(config.exchange)
+        let address = self.exchange.address(self.chain_id, Some(false)).ok()?;
+        Some(address.to_checksum(None))
     }
 
     /// Test basic connectivity
@@ -1022,11 +1026,7 @@ impl ClobClient {
     ) -> Result<ResolvedOptions> {
         let mut requested = options.copied().unwrap_or_default();
         // All position orders use the same contract, including negative risk markets.
-        if self
-            .order_builder
-            .as_ref()
-            .is_some_and(|builder| builder.exchange() == Exchange::V3)
-        {
+        if self.exchange == Exchange::V3 {
             requested.neg_risk = Some(false);
         }
         let tick = self.tick_snapshot(token_id, ttl);
@@ -2022,7 +2022,8 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
     }
 
-    /// Update balance allowance
+    /// Refresh the cached balance and allowances. Returns [`Value::Null`] when
+    /// the exchange acknowledges the refresh with an empty response.
     pub async fn update_balance_allowance(
         &self,
         params: Option<crate::types::BalanceAllowanceParams>,
@@ -2068,10 +2069,11 @@ impl ClobClient {
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
         let response = Self::ensure_success(response).await?;
 
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+        let body = response.bytes().await?;
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
     /// Check if an order is scoring
@@ -3699,6 +3701,7 @@ mod tests {
                 for (method, endpoint) in [
                     ("DELETE", "/cancel-market-orders"),
                     ("GET", "/balance-allowance"),
+                    ("GET", "/balance-allowance/update"),
                     ("GET", "/order-scoring"),
                     ("GET", "/data/order/123"),
                     ("GET", "/data/orders"),
@@ -3720,6 +3723,9 @@ mod tests {
                         },
                         "/balance-allowance" => {
                             client.get_balance_allowance(None).await.map(|_| ())
+                        },
+                        "/balance-allowance/update" => {
+                            client.update_balance_allowance(None).await.map(|_| ())
                         },
                         "/order-scoring" => client.is_order_scoring("123").await.map(|_| ()),
                         "/data/order/123" => client.get_order("123").await.map(|_| ()),

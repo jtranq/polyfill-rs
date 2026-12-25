@@ -1547,6 +1547,9 @@ impl BalanceAllowanceParams {
 pub enum AssetType {
     COLLATERAL,
     CONDITIONAL,
+    /// Exchange V3 position. Pass its ID in [`BalanceAllowanceParams::token_id`].
+    #[allow(non_camel_case_types)]
+    CONDITIONAL_V2,
 }
 
 impl std::fmt::Display for AssetType {
@@ -1554,6 +1557,7 @@ impl std::fmt::Display for AssetType {
         match self {
             AssetType::COLLATERAL => write!(f, "COLLATERAL"),
             AssetType::CONDITIONAL => write!(f, "CONDITIONAL"),
+            AssetType::CONDITIONAL_V2 => write!(f, "CONDITIONAL-V2"),
         }
     }
 }
