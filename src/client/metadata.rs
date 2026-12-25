@@ -7,6 +7,7 @@ use futures::{stream::FuturesUnordered, StreamExt};
 use lru::LruCache;
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
@@ -45,6 +46,7 @@ impl TokenCache {
 
 #[derive(Clone, Debug)]
 pub(super) struct Snapshot<T> {
+    started_at: Instant,
     value: T,
     pub(super) invalidated: Arc<AtomicBool>,
 }
@@ -217,6 +219,7 @@ impl<T: Clone + PartialEq> Cache<T> {
                 if let Some((start, value)) = &entry.cached {
                     if start.elapsed() < ttl {
                         return Ok(Snapshot {
+                            started_at: *start,
                             value: value.clone(),
                             invalidated: entry.invalidated.clone(),
                         });
@@ -226,6 +229,38 @@ impl<T: Clone + PartialEq> Cache<T> {
             pending.unwrap_or_else(|| entry.begin(background))
         };
         self.resolve(key, lookup, fetch).await
+    }
+
+    async fn watch<'a, F: Future<Output = Result<T>>>(
+        &self,
+        origin: &str,
+        keys: &HashSet<&'a str>,
+        ttl: Duration,
+        ahead: Duration,
+        fetch: impl Fn(&'a str) -> F,
+    ) -> Result<()> {
+        let slots = tokio::sync::Semaphore::new(4);
+        let age = ttl - ahead;
+        let mut workers = FuturesUnordered::new();
+        for &key in keys {
+            let (slots, fetch) = (&slots, &fetch);
+            workers.push(async move {
+                loop {
+                    let slot = slots.acquire().await.expect("private semaphore stays open");
+                    let snapshot = self
+                        .lookup(origin, key, age, true, timed_refresh(ttl, fetch(key)))
+                        .await?;
+                    drop(slot);
+                    // Measure from the request start. Recheck for invalidation
+                    // between deadlines without holding a network slot asleep.
+                    let remaining = age.saturating_sub(snapshot.started_at.elapsed());
+                    let wait = remaining.min(ahead / 2).max(Duration::from_millis(1));
+                    tokio::time::sleep(wait).await;
+                }
+            });
+        }
+        // Each worker runs until an error. Dropping the set cancels the rest.
+        workers.next().await.expect("validated nonempty watch list")
     }
 
     fn due_keys(&self, origin: &str, ttl: Duration, ahead: Duration) -> Vec<String> {
@@ -300,6 +335,7 @@ impl<T: Clone + PartialEq> Cache<T> {
                 }
                 entry.cached = Some((start, value.clone()));
                 Ok(Snapshot {
+                    started_at: start,
                     value,
                     invalidated: entry.invalidated.clone(),
                 })
@@ -329,22 +365,22 @@ impl super::ClobClient {
     /// Requests start up to this far ahead of expiry. On failure the affected
     /// entry and prepared paths are invalidated. No read extends the deadline.
     pub async fn run_metadata_refresh(&self, refresh_ahead: Duration) -> Result<()> {
-        let mut timer = self.refresh_timer(refresh_ahead)?;
+        self.validate_refresh_lead(refresh_ahead)?;
+        let mut timer = tokio::time::interval((refresh_ahead / 2).max(Duration::from_millis(1)));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
             self.refresh_active_metadata(refresh_ahead).await;
         }
     }
 
-    fn refresh_timer(&self, ahead: Duration) -> Result<tokio::time::Interval> {
+    fn validate_refresh_lead(&self, ahead: Duration) -> Result<()> {
         if ahead.is_zero() || ahead > self.order_metadata_ttl / 2 {
             return Err(PolyfillError::validation(
                 "Refresh lead time must be positive and at most half the metadata lifetime",
             ));
         }
-        let mut timer = tokio::time::interval((ahead / 2).max(Duration::from_millis(1)));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        Ok(timer)
+        Ok(())
     }
 
     /// Prime and keep a fixed set of outcomes warm even between bursts of orders.
@@ -352,59 +388,38 @@ impl super::ClobClient {
     /// the future to stop or change the set. An error stops the worker and is
     /// returned to the caller. Expired metadata never becomes a cache hit.
     ///
-    /// Allow enough lead time for a full pass at four outcomes in flight.
+    /// Allow enough lead time for four concurrent requests per field.
     /// V3 only fetches tick sizes. No worker starts automatically.
     pub async fn run_token_metadata_refresh(
         &self,
         tokens: &[String],
         ahead: Duration,
     ) -> Result<()> {
-        let mut timer = self.refresh_timer(ahead)?;
-        let keys: std::collections::HashSet<_> = tokens.iter().map(String::as_str).collect();
+        self.validate_refresh_lead(ahead)?;
+        let keys: HashSet<_> = tokens.iter().map(String::as_str).collect();
         if keys.is_empty() || keys.len() > CAPACITY || keys.iter().any(|id| id.trim().is_empty()) {
             return Err(PolyfillError::validation(
                 "Provide between 1 and 1024 distinct nonempty outcome IDs",
             ));
         }
-        loop {
-            timer.tick().await;
-            let mut pending = FuturesUnordered::new();
-            for key in &keys {
-                pending.push(self.warm_token(key, ahead));
-                if pending.len() == 4 {
-                    pending.next().await.unwrap()?;
-                }
-            }
-            while let Some(result) = pending.next().await {
-                result?;
-            }
-        }
-    }
-
-    async fn warm_token(&self, key: &str, ahead: Duration) -> Result<()> {
         let ttl = self.order_metadata_ttl;
-        // Start a speculative lookup early without shortening the lifetime
-        // seen by foreground orders or advancing the last trade time.
-        let age = ttl - ahead;
-        let tick = self.order_metadata.ticks.lookup(
-            &self.base_url,
-            key,
-            age,
-            true,
-            timed_refresh(ttl, self.fetch_tick_size(key)),
-        );
+        let tick = self
+            .order_metadata
+            .ticks
+            .watch(&self.base_url, &keys, ttl, ahead, |key| {
+                self.fetch_tick_size(key)
+            });
         if self.exchange == crate::Exchange::V3 {
-            tick.await?;
-        } else {
-            let risk = self.order_metadata.risks.lookup(
-                &self.base_url,
-                key,
-                age,
-                true,
-                timed_refresh(ttl, self.fetch_neg_risk(key)),
-            );
-            tokio::try_join!(tick, risk)?;
+            return tick.await;
         }
+
+        let risk = self
+            .order_metadata
+            .risks
+            .watch(&self.base_url, &keys, ttl, ahead, |key| {
+                self.fetch_neg_risk(key)
+            });
+        tokio::try_join!(tick, risk)?;
         Ok(())
     }
 
@@ -654,6 +669,29 @@ mod tests {
         assert!(client.run_metadata_refresh(TTL).await.is_err());
     }
 
+    async fn wait_for_refresh(
+        client: &ClobClient,
+        mut worker: impl Future<Output = Result<()>> + Unpin,
+    ) {
+        fn fresh<T>(cache: &Cache<T>) -> bool {
+            let entries = cache.0.lock();
+            entries
+                .peek("123")
+                .and_then(|e| e.cached.as_ref())
+                .is_some_and(|(start, _)| start.elapsed() < TTL - AHEAD)
+        }
+        let cache = &client.order_metadata;
+        tokio::select! {
+            result = &mut worker => panic!("refresh exited: {result:?}"),
+            _ = tokio::time::sleep(TTL) => panic!("no refresh"),
+            _ = async {
+                while !fresh(&cache.ticks) || (client.exchange != crate::Exchange::V3 && !fresh(&cache.risks)) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+    }
+
     #[tokio::test]
     async fn watched_tokens_stay_warm_while_idle_and_respect_invalidation() {
         let mut server = mockito::Server::new_async().await;
@@ -670,27 +708,92 @@ mod tests {
             .create_async()
             .await;
         let client = ClobClient::new(&server.url());
-        client.warm_token("123", AHEAD).await.unwrap();
-        for _ in 0..2 {
-            tokio::time::pause();
-            tokio::time::advance(TTL - AHEAD).await;
-            tokio::time::resume();
-            client.warm_token("123", AHEAD).await.unwrap();
+        let keys = ["123".to_owned()];
+        let mut worker = Box::pin(client.run_token_metadata_refresh(&keys, AHEAD));
+        for round in 0..3 {
+            if round > 0 {
+                tokio::time::pause();
+                tokio::time::advance(TTL - AHEAD).await;
+                tokio::time::resume();
+            }
+            wait_for_refresh(&client, &mut worker).await;
         }
+        drop(worker);
         let options = client
             .get_filled_order_options("123", None, TTL)
             .await
             .unwrap();
         client.invalidate_order_metadata("123");
         assert!(options.tick.value().is_err());
-        client
-            .for_exchange(crate::Exchange::V3)
-            .warm_token("123", AHEAD)
-            .await
-            .unwrap();
+        let v3 = client.for_exchange(crate::Exchange::V3);
+        let mut worker = Box::pin(v3.run_token_metadata_refresh(&keys, AHEAD));
+        wait_for_refresh(&v3, &mut worker).await;
         tick.assert_async().await;
         risk.assert_async().await;
         assert!(client.run_token_metadata_refresh(&[], AHEAD).await.is_err());
+    }
+
+    fn in_flight<T>(cache: &Cache<T>) -> usize {
+        cache
+            .0
+            .lock()
+            .iter()
+            .filter(|(_, e)| e.pending.strong_count() > 0)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn watched_reads_are_bounded_and_cancelled_on_drop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = ClobClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let keys: Vec<_> = (0..10).map(|i| i.to_string()).collect();
+        let mut worker = Box::pin(client.run_token_metadata_refresh(&keys, AHEAD));
+        assert!(futures::poll!(&mut worker).is_pending());
+        let cache = &client.order_metadata;
+        assert_eq!(in_flight(&cache.risks), 4);
+        assert_eq!(in_flight(&cache.ticks), 4);
+        drop(worker);
+        assert_eq!(in_flight(&cache.risks), 0);
+        assert_eq!(in_flight(&cache.ticks), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn watched_refresh_uses_the_first_due_field_between_poll_ticks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = ClobClient::new(&origin);
+        let cache = &client.order_metadata;
+        cache
+            .risks
+            .get(&origin, "123", TTL, async { Ok(false) })
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(25)).await;
+        cache
+            .ticks
+            .get(&origin, "123", TTL, async { Ok(Decimal::ONE) })
+            .await
+            .unwrap();
+
+        // Risk is due at 800 ms and tick size at 825 ms. The regular worker
+        // polls at 750 ms and 850 ms, so the first refresh must wake it early.
+        tokio::time::advance(Duration::from_millis(725)).await;
+        let keys = ["123".to_owned()];
+        let mut worker = Box::pin(client.run_token_metadata_refresh(&keys, AHEAD));
+        assert!(futures::poll!(&mut worker).is_pending());
+        tokio::time::advance(Duration::from_millis(49)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(&cache.risks), 0);
+
+        tokio::time::advance(Duration::from_millis(2)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(&cache.risks), 1);
+        assert_eq!(in_flight(&cache.ticks), 0);
+
+        // The risk request has no response. Tick refresh still starts on time.
+        tokio::time::advance(Duration::from_millis(25)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(&cache.ticks), 1);
     }
 
     #[tokio::test]
