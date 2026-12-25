@@ -3,14 +3,14 @@ name = "polyfill-rs"
 version = "0.7.0"
 edition = "2021"
 authors = ["Julius Tranquilli <jtranqs@gmail.com>"]
-description = "The Fastest Polymarket Client On The Market."
+description = "Rust client for Polymarket trading, order signing and sequenced order books."
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/floor-licker/polyfill-rs"
+repository = "https://github.com/jtranq/polyfill-rs"
 readme = "README.md"
 keywords = ["polymarket", "clob", "trading", "prediction-market", "crypto"]
 categories = ["api-bindings", "network-programming"]
 documentation = "https://docs.rs/polyfill-rs"
-homepage = "https://github.com/floor-licker/polyfill-rs"
+homepage = "https://github.com/jtranq/polyfill-rs"
 [dependencies]
 # Pin base64ct to avoid Edition 2024 requirement
 base64ct = "=1.6.0"
@@ -66,7 +66,7 @@ lru = "0.16.4"
 tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls"] }
 
 # Optional benchmark-only dependency for comparing against Polymarket's active Rust SDK.
-polymarket_client_sdk_v2 = { version = "0.6.0-canary.1", git = "https://github.com/Polymarket/rs-clob-client-v2", rev = "8ba5008733c3c03e92041eef8b1cb8495dbed718", features = ["clob"], optional = true }
+polymarket_client_sdk_v2 = { version = "=0.10.0", features = ["clob"], optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
@@ -94,6 +94,10 @@ test = true
 [[example]]
 name = "side_by_side_benchmark"
 required-features = ["side-by-side-benchmark"]
+
+[[example]]
+name = "order_latency"
+required-features = ["official-client-benchmark"]
 
 [[example]]
 name = "official_client_side_by_side_benchmark"

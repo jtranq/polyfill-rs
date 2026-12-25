@@ -24,7 +24,7 @@ use polymarket_client_sdk_v2::clob::{Client as OfficialClient, Config as Officia
 type BenchResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 const INITIAL_CURSOR: &str = "MA==";
-const OFFICIAL_SDK_REV: &str = "8ba5008733c3c03e92041eef8b1cb8495dbed718";
+const OFFICIAL_SDK_VERSION: &str = "0.10.0";
 
 #[derive(Debug, Clone, Copy)]
 struct Sample {
@@ -440,7 +440,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Parse iterations: {parse_iterations}");
     println!("Delay: {} ms", delay.as_millis());
     println!("polyfill-rs background keepalive: {keepalive}");
-    println!("rs-clob-client-v2 rev: {OFFICIAL_SDK_REV}");
+    println!("rs-clob-client-v2 version: {OFFICIAL_SDK_VERSION}");
     println!();
 
     println!("Cold start: client construction + first typed request");
