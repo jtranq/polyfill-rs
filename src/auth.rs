@@ -163,15 +163,16 @@ impl ClientSigner {
     }
 
     pub(crate) async fn l1_headers(&self, chain: u64, nonce: Option<U256>) -> Result<Headers> {
-        let signer = match self {
-            Self::Local(local) => return create_l1_headers(local, nonce),
-            Self::External(signer) => signer,
-        };
         let timestamp = get_current_unix_time_secs().to_string();
         let nonce = nonce.unwrap_or_default();
-        let address = signer.address();
+        let address = self.address();
         let (message, domain) = auth_payload(address, timestamp.clone(), nonce, chain);
-        let signature = external_signature(signer, &message, &domain, address).await?;
+        let signature = match self {
+            Self::Local(signer) => local_auth_signature(signer, &message, &domain)?,
+            Self::External(signer) => {
+                external_signature(signer, &message, &domain, address).await?
+            },
+        };
         Ok(HashMap::from([
             (POLY_ADDR_HEADER, encode_prefixed(address.as_slice())),
             (POLY_SIG_HEADER, encode_prefixed(signature.as_bytes())),
@@ -316,17 +317,25 @@ fn auth_payload(
     (auth_struct, domain)
 }
 
-/// Sign CLOB authentication message using EIP-712
+fn local_auth_signature(
+    signer: &PrivateKeySigner,
+    message: &ClobAuth,
+    domain: &Eip712Domain,
+) -> Result<alloy_primitives::Signature> {
+    signer
+        .sign_typed_data_sync(message, domain)
+        .map_err(|e| PolyfillError::crypto(format!("EIP-712 signature failed: {e}")))
+}
+
+/// Sign a CLOB authentication message on the signer's chain, defaulting to Polygon.
 pub fn sign_clob_auth_message(
     signer: &PrivateKeySigner,
     timestamp: String,
     nonce: U256,
 ) -> Result<String> {
-    let (auth_struct, domain) = auth_payload(signer.address(), timestamp, nonce, 137);
-    let signature = signer
-        .sign_typed_data_sync(&auth_struct, &domain)
-        .map_err(|e| PolyfillError::crypto(format!("EIP-712 signature failed: {}", e)))?;
-
+    let chain = signer.chain_id().unwrap_or(crate::DEFAULT_CHAIN_ID);
+    let (message, domain) = auth_payload(signer.address(), timestamp, nonce, chain);
+    let signature = local_auth_signature(signer, &message, &domain)?;
     Ok(encode_prefixed(signature.as_bytes()))
 }
 
@@ -744,6 +753,94 @@ mod tests {
         assert_ne!(sig1, sig2);
         assert_ne!(sig1, sig3);
         assert_ne!(sig2, sig3);
+    }
+
+    #[test]
+    fn l1_signatures_honor_the_signer_chain_and_default_to_polygon() {
+        use alloy_signer::Signer;
+
+        // Polymarket Rust SDK v0.10.0, auth::tests::l1_headers_should_succeed.
+        let signer: PrivateKeySigner =
+            "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+                .parse()
+                .unwrap();
+        let sign = |key: &PrivateKeySigner| {
+            sign_clob_auth_message(key, "10000000".into(), U256::from(23)).unwrap()
+        };
+        let polygon = sign(&signer);
+        assert_eq!(polygon, sign(&signer.clone().with_chain_id(Some(137))));
+        let amoy = sign(&signer.with_chain_id(Some(80002)));
+        assert_eq!(
+            amoy,
+            concat!(
+                "0xf62319a987514da40e57e2f4d7529f7bac38f0355bd88bb5adbb3768d80de6c1",
+                "682518e0af677d5260366425f4361e7b70c25ae232aff0ab2331e2b164a1aedc1b"
+            )
+        );
+        assert_ne!(polygon, amoy);
+    }
+
+    #[tokio::test]
+    async fn l1_api_key_requests_use_the_client_chain() {
+        use crate::{ClientConfig, ClobClient};
+
+        let key = "22".repeat(32);
+        let signer: PrivateKeySigner = key.parse().unwrap();
+        let address = signer.address();
+        for chain in [137, 80002] {
+            let mut server = mockito::Server::new_async().await;
+            let verify = move |request: &mockito::Request| {
+                let timestamp = request.header(POLY_TS_HEADER)[0]
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let signature: alloy_primitives::Signature = request.header(POLY_SIG_HEADER)[0]
+                    .to_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let (message, domain) = auth_payload(address, timestamp, U256::from(23), chain);
+                let digest = message.eip712_signing_hash(&domain);
+                signature.recover_address_from_prehash(&digest).ok() == Some(address)
+            };
+            let create = server
+                .mock("POST", "/auth/api-key")
+                .match_header(POLY_NONCE_HEADER, "23")
+                .match_request(verify)
+                .with_status(400)
+                .with_body(r#"{"error":"key exists"}"#)
+                .expect(2)
+                .create_async()
+                .await;
+            let derive = server
+                .mock("GET", "/auth/derive-api-key")
+                .match_header(POLY_NONCE_HEADER, "23")
+                .match_request(verify)
+                .with_body(r#"{"apiKey":"derived","secret":"dGVzdA==","passphrase":"test"}"#)
+                .expect(2)
+                .create_async()
+                .await;
+            let config = ClientConfig {
+                base_url: server.url(),
+                chain,
+                ..Default::default()
+            };
+            let local = ClobClient::from_config(ClientConfig {
+                private_key: Some(key.clone()),
+                ..config.clone()
+            })
+            .unwrap();
+            let external = ClobClient::from_signer(config, signer.clone()).unwrap();
+            for client in [local, external] {
+                let credentials = client
+                    .create_or_derive_api_key(Some(U256::from(23)))
+                    .await
+                    .unwrap();
+                assert_eq!(credentials.api_key, "derived");
+            }
+            create.assert_async().await;
+            derive.assert_async().await;
+        }
     }
 
     #[test]
