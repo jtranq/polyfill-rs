@@ -4,8 +4,8 @@
 //! for the Polymarket CLOB, including EIP-712 signature generation.
 
 use crate::auth::{
-    sign_order_message, sign_order_message_with_domain, sign_poly1271_order_message_with_domain,
-    PreparedOrderDomain, SignedOrderMessage,
+    sign_order_message_with_domain, sign_poly1271_order_message_with_domain, PreparedOrderDomain,
+    SignedOrderMessage,
 };
 use crate::errors::{PolyfillError, Result};
 use crate::types::{
@@ -25,6 +25,56 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BYTES32_ZERO: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
+/// The contract used to sign an order. Both exchanges call the asset `tokenId` on the wire.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Exchange {
+    /// CTF token orders. The negative risk flag selects the contract.
+    #[default]
+    V2,
+    /// Position orders. A single contract handles all markets on a supported chain.
+    V3,
+}
+
+impl Exchange {
+    /// Translate the market version returned by Gamma or the CLOB.
+    /// Legacy markets can omit the version.
+    pub fn from_market_version(version: Option<&str>) -> Result<Self> {
+        match version {
+            None | Some("v1") => Ok(Self::V2),
+            Some("v2") => Ok(Self::V3),
+            Some(other) => Err(PolyfillError::validation(format!(
+                "Unsupported market version {other}"
+            ))),
+        }
+    }
+
+    /// Prepare the EIP-712 domain. Only Exchange V2 requires `neg_risk`.
+    pub fn domain(self, chain_id: u64, neg_risk: Option<bool>) -> Result<PreparedOrderDomain> {
+        let contract = self.address(chain_id, neg_risk)?;
+        Ok(match self {
+            Self::V2 => PreparedOrderDomain::new(chain_id, contract),
+            Self::V3 => PreparedOrderDomain::with_version(chain_id, contract, "3"),
+        })
+    }
+
+    pub(crate) fn address(self, chain_id: u64, neg_risk: Option<bool>) -> Result<Address> {
+        match self {
+            Self::V2 => {
+                let risk = neg_risk.ok_or_else(|| {
+                    PolyfillError::validation("Cannot create order without neg_risk")
+                })?;
+                exchange_address_for(chain_id, risk)
+            },
+            Self::V3 if matches!(chain_id, 137 | 80002) => Ok(alloy_primitives::address!(
+                "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
+            )),
+            Self::V3 => Err(PolyfillError::config(format!(
+                "No Exchange V3 contract for chain {chain_id}"
+            ))),
+        }
+    }
+}
+
 /// Signature types for orders
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SigType {
@@ -34,7 +84,7 @@ pub enum SigType {
     PolyProxy = 1,
     /// EIP712 signatures signed by EOAs that own Polymarket Gnosis safes
     PolyGnosisSafe = 2,
-    /// EIP-1271 smart contract wallet signatures (V2 orders only)
+    /// EIP-1271 smart contract wallet signatures
     Poly1271 = 3,
 }
 
@@ -71,6 +121,7 @@ pub struct OrderBuilder {
     signer_address: Address,
     signer_checksum: String,
     sig_type: SigType,
+    exchange: Exchange,
     funder: Address,
     funder_checksum: String,
 }
@@ -350,9 +401,21 @@ impl OrderBuilder {
             signer_address,
             signer_checksum,
             sig_type,
+            exchange: Exchange::V2,
             funder,
             funder_checksum,
         }
+    }
+
+    /// Select the signing contract. On V3 use position IDs in the `token_id` fields.
+    #[must_use]
+    pub fn with_exchange(mut self, exchange: Exchange) -> Self {
+        self.exchange = exchange;
+        self
+    }
+
+    pub fn exchange(&self) -> Exchange {
+        self.exchange
     }
 
     /// Get signature type as u8
@@ -377,8 +440,7 @@ impl OrderBuilder {
         let token_id = token_id.into();
         let token_id_u256 = parse_token_id(&token_id)?;
         let round_config = parse_round_config(tick_size)?;
-        let exchange = exchange_address_for(chain_id, neg_risk)?;
-        let domain = PreparedOrderDomain::new(chain_id, exchange);
+        let domain = self.exchange.domain(chain_id, Some(neg_risk))?;
         let (builder_bytes, builder_code) = parse_optional_bytes32("builder_code", builder_code)?;
         let (metadata_bytes, metadata) = parse_optional_bytes32("metadata", metadata)?;
 
@@ -540,17 +602,11 @@ impl OrderBuilder {
             min_order_size,
         )?;
 
-        let neg_risk = options
-            .neg_risk
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without neg_risk"))?;
-
-        let exchange_address = exchange_address_for(chain_id, neg_risk)?;
-
         self.build_signed_order(
             order_args.token_id.clone(),
             order_args.side,
             chain_id,
-            exchange_address,
+            options.neg_risk,
             maker_amount,
             taker_amount,
             0,
@@ -579,17 +635,11 @@ impl OrderBuilder {
             &round_config,
         )?;
 
-        let neg_risk = options
-            .neg_risk
-            .ok_or_else(|| PolyfillError::validation("Cannot create order without neg_risk"))?;
-
-        let exchange_address = exchange_address_for(chain_id, neg_risk)?;
-
         self.build_signed_order(
             order_args.token_id.clone(),
             order_args.side,
             chain_id,
-            exchange_address,
+            options.neg_risk,
             maker_amount,
             taker_amount,
             order_args.expiration.unwrap_or(0),
@@ -605,7 +655,7 @@ impl OrderBuilder {
         token_id: String,
         side: Side,
         chain_id: u64,
-        exchange: Address,
+        neg_risk: Option<bool>,
         maker_amount: U256,
         taker_amount: U256,
         expiration: u64,
@@ -638,16 +688,8 @@ impl OrderBuilder {
             builder: builder_bytes,
         };
 
-        let signature = match self.sig_type {
-            SigType::Poly1271 => sign_poly1271_order_message_with_domain(
-                &self.signer,
-                order,
-                &PreparedOrderDomain::new(chain_id, exchange),
-                self.funder,
-                chain_id,
-            )?,
-            _ => sign_order_message(&self.signer, order, chain_id, exchange)?,
-        };
+        let domain = self.exchange.domain(chain_id, neg_risk)?;
+        let signature = self.sign_message(order, &domain, chain_id)?;
 
         Ok(SignedOrderRequest {
             salt: seed,
@@ -668,6 +710,24 @@ impl OrderBuilder {
 }
 
 impl OrderBuilder {
+    fn sign_message(
+        &self,
+        order: SignedOrderMessage,
+        domain: &PreparedOrderDomain,
+        chain_id: u64,
+    ) -> Result<String> {
+        match self.sig_type {
+            SigType::Poly1271 => sign_poly1271_order_message_with_domain(
+                &self.signer,
+                order,
+                domain,
+                self.funder,
+                chain_id,
+            ),
+            _ => sign_order_message_with_domain(&self.signer, order, domain),
+        }
+    }
+
     fn order_signer_address(&self) -> Address {
         match self.sig_type {
             SigType::Poly1271 => self.funder,
@@ -743,6 +803,7 @@ impl PreparedOrderPath {
 
     pub(crate) fn matches_builder(&self, chain_id: u64, builder: &OrderBuilder) -> bool {
         self.chain_id == chain_id
+            && self.builder.exchange == builder.exchange
             && self.builder.signer_address == builder.signer_address
             && self.builder.funder == builder.funder
             && self.builder.sig_type == builder.sig_type
@@ -821,16 +882,9 @@ impl PreparedOrderPath {
             builder: self.builder_bytes,
         };
 
-        let signature = match self.builder.sig_type {
-            SigType::Poly1271 => sign_poly1271_order_message_with_domain(
-                &self.builder.signer,
-                order,
-                &self.domain,
-                self.builder.funder,
-                self.chain_id,
-            )?,
-            _ => sign_order_message_with_domain(&self.builder.signer, order, &self.domain)?,
-        };
+        let signature = self
+            .builder
+            .sign_message(order, &self.domain, self.chain_id)?;
 
         Ok(SignedOrderRequest {
             salt: seed,
@@ -862,6 +916,67 @@ mod tests {
                 .parse()
                 .expect("valid private key");
         OrderBuilder::new(signer, None, None)
+    }
+
+    #[test]
+    fn v3_signatures_match_official_sdk() {
+        // polymarket_client_sdk_v2 0.10.0, position_id, buy 5 at 0.20.
+        // Set salt and timestamp on the built payload before calling Client::sign.
+        let signer: PrivateKeySigner = "22".repeat(32).parse().unwrap();
+        let wallet = alloy_primitives::address!("0x000000000000000000000000000000000000d077");
+        const POLYGON_EOA: &str = concat!(
+            "0x9af9862852d3e0cfb1dd40661cd8b2557e0291afedd03e18fce539ca30d0341e",
+            "79b35c05f050c60ffd0f6f7a363700d4dc27cd8c43d81ba6e63c03fa84ddea0f",
+            "1b",
+        );
+        const AMOY_EOA: &str = concat!(
+            "0xa3d09030382b223f3e963270e4bb8146eed1f040b621095e9b43ba92033807df",
+            "6725d8e89359650860dc889558c72e01bb74b4e018d5bff280939366bf62c749",
+            "1b",
+        );
+        const POLYGON_POLY1271: &str = concat!(
+            "0xfd3a8310c82dfa3639b3e54ada7efbcf03fd01fbcdc35d4998426ba477995c9d",
+            "5b7f6672de0acf9944cebd6c21509d4b07875d129f8371612c2a16e474acc6a8",
+            "1c466c63910185bbd55e8679264200c4e0abdcbb0c6264eb3d41d13326022e09",
+            "5b6814859c22020105275eba8b46528be2edd6078dea415bec6d90f2076b0c8a",
+            "c64f726465722875696e743235362073616c742c61646472657373206d616b65",
+            "722c61646472657373207369676e65722c75696e7432353620746f6b656e4964",
+            "2c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b",
+            "6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174",
+            "757265547970652c75696e743235362074696d657374616d702c627974657333",
+            "32206d657461646174612c62797465733332206275696c6465722900ba",
+        );
+        for (chain, kind, expected) in [
+            (137, SigType::Eoa, POLYGON_EOA),
+            (80002, SigType::Eoa, AMOY_EOA),
+            (137, SigType::Poly1271, POLYGON_POLY1271),
+        ] {
+            let funder = (kind == SigType::Poly1271).then_some(wallet);
+            let builder =
+                OrderBuilder::new(signer.clone(), Some(kind), funder).with_exchange(Exchange::V3);
+            let path = builder.prepare_order_path(chain,
+                "100000000000000000000000000000000000000000000000000000000000000000000000000000",
+                dec!(0.01), true, None, None).unwrap();
+            let order = SignedOrderMessage {
+                salt: U256::from(12345),
+                maker: builder.funder,
+                signer: builder.order_signer_address(),
+                token_id: path.token_id_u256,
+                maker_amount: U256::from(1_000_000),
+                taker_amount: U256::from(5_000_000),
+                side: Side::BUY as u8,
+                signature_type: kind as u8,
+                timestamp: U256::from(1_716_000_000_000_u64),
+                metadata: B256::ZERO,
+                builder: B256::ZERO,
+            };
+            assert_eq!(
+                builder.sign_message(order, &path.domain, chain).unwrap(),
+                expected
+            );
+        }
+        assert!(Exchange::V3.domain(1, None).is_err());
+        assert!(Exchange::V2.domain(137, None).is_err());
     }
 
     #[test]
@@ -1242,6 +1357,39 @@ mod tests {
             assert!(path
                 .create_market_order(buy.side, buy.amount, off_tick, buy.order_type)
                 .is_err());
+        }
+    }
+
+    #[test]
+    fn market_buys_match_signed_amounts_from_fine_tick_settlements() {
+        // These are the taker order inputs from matchOrders. The shares filled
+        // at the resting price can differ from the signed share amount.
+        for (exchange, amount, price, maker, taker) in [
+            // https://polygonscan.com/tx/0x824d898eb2767a6cb802463542763d49dc2a9fa5b63166f79bdc7af2f310c45c
+            (Exchange::V2, dec!(1.31), dec!(0.017), "1310000", "77058820"),
+            // https://polygonscan.com/tx/0xd0985e46adbf465a50790198ed92151ddfc6ca1de6203df9e44511b6e3e6de11
+            (Exchange::V3, dec!(6.59), dec!(0.507), "6590000", "12998020"),
+        ] {
+            let builder = test_builder().with_exchange(exchange);
+            let tick = dec!(0.001);
+            let path = builder
+                .prepare_order_path(137, "123", tick, false, None, None)
+                .unwrap();
+            let args = MarketOrderArgs::new("123", amount, Side::BUY, OrderType::FOK);
+            let options = CreateOrderOptions {
+                tick_size: Some(tick),
+                neg_risk: Some(false),
+            };
+            for order in [
+                builder
+                    .create_market_order(137, &args, price, &options)
+                    .unwrap(),
+                path.create_market_order(args.side, amount, price, args.order_type)
+                    .unwrap(),
+            ] {
+                assert_eq!(order.maker_amount, maker);
+                assert_eq!(order.taker_amount, taker);
+            }
         }
     }
 

@@ -16,6 +16,7 @@ use crate::auth::{
 };
 use crate::errors::{PolyfillError, Result};
 use crate::http_config::{create_colocated_client, create_internet_client, prewarm_connections};
+use crate::orders::Exchange;
 use crate::types::{
     BuilderFeeRateResponse, CancelOrdersResponse, ClientConfig, ClobMarketInfo, CreateOrderOptions,
     MarketOrderArgs, OrderArgs, OrderType, PostOrder, PostOrderOptions, PostOrderResponse, Side,
@@ -114,19 +115,21 @@ fn extract_hostname(host: &str) -> Option<&str> {
 }
 
 /// Main client for interacting with Polymarket API
+#[derive(Clone)]
 pub struct ClobClient {
     pub http_client: Client,
     pub base_url: String,
     chain_id: u64,
-    heartbeat_sender: tokio::sync::Mutex<()>,
+    exchange: Exchange,
+    heartbeat_sender: Arc<tokio::sync::Mutex<()>>,
     signer: Option<PrivateKeySigner>,
     api_creds: Option<PreparedApiCredentials>,
     builder_code: Option<String>,
     order_builder: Option<crate::orders::OrderBuilder>,
     pub(crate) order_metadata: Arc<TokenCache>,
     order_metadata_ttl: Duration,
-    market_fees: Cache<Option<crate::types::ClobFeeDetails>>,
-    builder_fees: Cache<u32>,
+    market_fees: Arc<Cache<Option<crate::types::ClobFeeDetails>>>,
+    builder_fees: Arc<Cache<u32>>,
     fee_cache_ttl: Duration,
     #[allow(dead_code)]
     connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
@@ -251,6 +254,7 @@ impl ClobClient {
             http_client,
             base_url: host.to_string(),
             chain_id,
+            exchange: Exchange::V2,
             heartbeat_sender: Default::default(),
             signer: auth.signer,
             api_creds: auth.api_creds,
@@ -258,8 +262,8 @@ impl ClobClient {
             order_builder,
             order_metadata: Arc::default(),
             order_metadata_ttl: Duration::from_secs(1),
-            market_fees: Cache::default(),
-            builder_fees: Cache::default(),
+            market_fees: Arc::default(),
+            builder_fees: Arc::default(),
             fee_cache_ttl: Duration::ZERO,
             connection_manager,
         }
@@ -272,7 +276,21 @@ impl ClobClient {
         Self::build_client(host, 137, http_client, ClientAuthConfig::default())
     }
 
-    /// Create a V2-native client from config.
+    /// Use this exchange for all orders signed by the returned client. Connections,
+    /// metadata, fee caches and the heartbeat sender are shared with the original.
+    /// Choose once per market with `client.for_exchange(market.exchange()?)`.
+    /// For Exchange V3 pass the position ID wherever a token ID is expected.
+    #[must_use]
+    pub fn for_exchange(&self, exchange: Exchange) -> Self {
+        let mut client = self.clone();
+        client.exchange = exchange;
+        client.order_builder = client
+            .order_builder
+            .map(|builder| builder.with_exchange(exchange));
+        client
+    }
+
+    /// Create a client from config. Orders default to Exchange V2.
     pub fn from_config(config: ClientConfig) -> Result<Self> {
         let signer = match config.private_key.as_deref() {
             Some(private_key) => Some(
@@ -426,10 +444,11 @@ impl ClobClient {
         Some(config.conditional_tokens)
     }
 
-    /// Get the exchange contract address for the current chain
+    /// Get the selected exchange contract on this chain. For V2 this returns
+    /// the standard contract since negative risk is determined per market.
     pub fn get_exchange_address(&self) -> Option<String> {
-        let config = crate::orders::get_contract_config(self.chain_id, false)?;
-        Some(config.exchange)
+        let address = self.exchange.address(self.chain_id, Some(false)).ok()?;
+        Some(address.to_checksum(None))
     }
 
     /// Test basic connectivity
@@ -549,7 +568,7 @@ impl ClobClient {
         Ok(price)
     }
 
-    /// Get V2 CLOB-level market info for a condition ID.
+    /// Get CLOB-level market info for a condition ID.
     pub async fn get_clob_market_info(&self, condition_id: &str) -> Result<ClobMarketInfo> {
         let market = self.fetch_clob_market_info(condition_id).await?;
         self.market_fees.check_observation(condition_id, &market.fd);
@@ -1005,7 +1024,11 @@ impl ClobClient {
         options: Option<&CreateOrderOptions>,
         ttl: Duration,
     ) -> Result<ResolvedOptions> {
-        let requested = options.copied().unwrap_or_default();
+        let mut requested = options.copied().unwrap_or_default();
+        // All position orders use the same contract, including negative risk markets.
+        if self.exchange == Exchange::V3 {
+            requested.neg_risk = Some(false);
+        }
         let tick = self.tick_snapshot(token_id, ttl);
         let (tick, risk) = if requested.neg_risk.is_some() {
             (tick.await?, None)
@@ -1383,7 +1406,7 @@ impl ClobClient {
     ) -> Result<PostOrderResponse> {
         if !path.matches_builder(self.chain_id, self.order_builder()?) {
             return Err(PolyfillError::validation(
-                "Prepared order path belongs to a different account or chain",
+                "Prepared order path belongs to a different account, chain or exchange",
             ));
         }
         let order = path.create_limit_order(side, price, size, expiration)?;
@@ -1999,7 +2022,8 @@ impl ClobClient {
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
     }
 
-    /// Update balance allowance
+    /// Refresh the cached balance and allowances. Returns [`Value::Null`] when
+    /// the exchange acknowledges the refresh with an empty response.
     pub async fn update_balance_allowance(
         &self,
         params: Option<crate::types::BalanceAllowanceParams>,
@@ -2045,10 +2069,11 @@ impl ClobClient {
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
         let response = Self::ensure_success(response).await?;
 
-        response
-            .json::<Value>()
-            .await
-            .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {}", e), None))
+        let body = response.bytes().await?;
+        if body.is_empty() {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::from_slice(&body)?)
     }
 
     /// Check if an order is scoring
@@ -2616,6 +2641,7 @@ pub type PolyfillClient = ClobClient;
 
 #[cfg(test)]
 mod tests {
+    mod exchange;
     mod local_book;
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
     use crate::types::{
@@ -2887,6 +2913,7 @@ mod tests {
             "data": [
                 {
                     "condition_id": "0x123",
+                    "version": "v2",
                     "tokens": [
                         {"token_id": "0x456", "outcome": "Yes", "price": 0.5, "winner": false},
                         {"token_id": "0x789", "outcome": "No", "price": 0.5, "winner": false}
@@ -2937,6 +2964,7 @@ mod tests {
         let markets = result.unwrap();
         assert_eq!(markets.data.len(), 1);
         assert_eq!(markets.data[0].question, "Will this test pass?");
+        assert_eq!(markets.data[0].exchange().unwrap(), crate::Exchange::V3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3673,6 +3701,7 @@ mod tests {
                 for (method, endpoint) in [
                     ("DELETE", "/cancel-market-orders"),
                     ("GET", "/balance-allowance"),
+                    ("GET", "/balance-allowance/update"),
                     ("GET", "/order-scoring"),
                     ("GET", "/data/order/123"),
                     ("GET", "/data/orders"),
@@ -3694,6 +3723,9 @@ mod tests {
                         },
                         "/balance-allowance" => {
                             client.get_balance_allowance(None).await.map(|_| ())
+                        },
+                        "/balance-allowance/update" => {
+                            client.update_balance_allowance(None).await.map(|_| ())
                         },
                         "/order-scoring" => client.is_order_scoring("123").await.map(|_| ()),
                         "/data/order/123" => client.get_order("123").await.map(|_| ()),
@@ -4374,6 +4406,7 @@ mod tests {
             Some("0x1111111111111111111111111111111111111111111111111111111111111111")
         );
         assert_eq!(info.t.len(), 2);
+        assert_eq!(info.exchange().unwrap(), crate::Exchange::V2);
         assert_eq!(info.mos, Decimal::from_str("5").unwrap());
         assert_eq!(info.mts, Decimal::from_str("0.01").unwrap());
         assert_eq!(info.tbf, Decimal::ZERO);

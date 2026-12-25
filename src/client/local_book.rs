@@ -26,6 +26,7 @@ impl From<&OrderBookSummary> for MarketInputs {
 /// Prices, balances and fees are never stored in this path.
 #[derive(Clone, Debug)]
 pub struct PreparedMarketOrderPath {
+    exchange: Exchange,
     token_id: String,
     origin: String,
     owner: std::sync::Weak<TokenCache>,
@@ -41,7 +42,7 @@ impl ClobClient {
         &self,
         token_id: &str,
     ) -> Result<PreparedMarketOrderPath> {
-        self.order_builder()?;
+        let exchange = self.order_builder()?.exchange();
         let inputs = self
             .order_metadata
             .markets
@@ -64,6 +65,7 @@ impl ClobClient {
             .await?;
         inputs.value()?;
         Ok(PreparedMarketOrderPath {
+            exchange,
             token_id: token_id.to_owned(),
             origin: self.base_url.clone(),
             owner: Arc::downgrade(&self.order_metadata),
@@ -84,12 +86,13 @@ impl ClobClient {
         args: &MarketOrderArgs,
         max_age: Duration,
     ) -> Result<SignedOrderRequest> {
-        if args.token_id != path.token_id
+        if path.exchange != self.order_builder()?.exchange()
+            || args.token_id != path.token_id
             || path.origin != self.base_url
             || !path.owner.ptr_eq(&Arc::downgrade(&self.order_metadata))
         {
             return Err(PolyfillError::validation(
-                "Market path must match this client and token",
+                "Market path must match this client, exchange and token",
             ));
         }
         let order = self.market_args(args)?;

@@ -4,7 +4,7 @@
 [![Documentation](https://docs.rs/polyfill-rs/badge.svg)](https://docs.rs/polyfill-rs)
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 
-A high-performance Polymarket Rust client with latency-optimized data structures and allocator-conscious hot paths. Authenticated trading uses the Polymarket V2 API.
+A high-performance Polymarket Rust client with latency-optimized data structures and allocator-conscious hot paths. Orders support Exchange V2 tokens and Exchange V3 positions.
 
 At the time that this project was started, `polymarket-rs-client` was a Polymarket Rust Client with a few GitHub stars, but which seemed to be unmaintained. I took on the task of creating a Rust client which could beat the benchmarks quoted in the README.md of that project, with the added constraint of also maintaining zero alloc hot paths.
 
@@ -47,6 +47,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Choosing the exchange
+
+A `v1` market uses Exchange V2 tokens. A `v2` market uses Exchange V3 positions. Choose once when you load the market so repeated orders need no extra lookup.
+
+```rust
+let market = client.get_market(condition_id).await?;
+let trader = client.for_exchange(market.exchange()?);
+let id = &market.tokens[0].token_id;
+let path = trader.prepare_order_path(id, None, None, None).await?;
+```
+
+Use `trader` for limit orders, market orders and prepared paths. It shares connections, caches and heartbeat coordination with `client`. The original client defaults to Exchange V2. The compact response from `get_clob_market_info` also provides `exchange()`. An omitted version selects V2. An unknown version returns an error.
+
+If you already have a position ID from [Gamma](https://docs.polymarket.com/market-data/market-details#market-outcomes), use `client.for_exchange(polyfill_rs::Exchange::V3)` and pass the position ID in `token_id`. The wire field is still `tokenId`. Exchange V3 uses one signing contract for all markets and skips the negative risk lookup.
+
+For [position allowances](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations) use `AssetType::CONDITIONAL_V2` and the position ID in `BalanceAllowanceParams::token_id` for both `update_balance_allowance` and `get_balance_allowance`. Use `trader.get_exchange_address()` to find the matching entry in `allowances`.
 
 ## Trading heartbeats
 

@@ -671,7 +671,7 @@ pub struct ApiCredentials {
     pub passphrase: String,
 }
 
-/// Limit order arguments for V2 order creation.
+/// Limit order arguments. On Exchange V3 `token_id` is the position ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderArgs {
     pub token_id: String,
@@ -711,7 +711,7 @@ impl Default for OrderArgs {
     }
 }
 
-/// Market order arguments for V2 order creation.
+/// Market order arguments. On Exchange V3 `token_id` is the position ID.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarketOrderArgs {
     pub token_id: String,
@@ -864,6 +864,9 @@ pub struct ClobFeeDetails {
 /// CLOB market info returned by `GET /clob-markets/{condition_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClobMarketInfo {
+    /// Market version, named `v` by the compact CLOB endpoint.
+    #[serde(default, alias = "version")]
+    pub v: Option<String>,
     #[serde(default)]
     pub c: Option<String>,
     #[serde(default)]
@@ -909,6 +912,13 @@ pub struct ClobMarketInfo {
     pub oas: Option<u64>,
 }
 
+impl ClobMarketInfo {
+    /// Select the signing contract for the outcome IDs in this response.
+    pub fn exchange(&self) -> crate::errors::Result<crate::orders::Exchange> {
+        crate::orders::Exchange::from_market_version(self.v.as_deref())
+    }
+}
+
 /// Builder fee response returned by `GET /fees/builder-fees/{builder_code}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -922,6 +932,9 @@ pub struct BuilderFeeRateResponse {
 /// Market information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Market {
+    /// Market version. Use [`Self::exchange`] to select the signing contract.
+    #[serde(default)]
+    pub version: Option<String>,
     pub condition_id: String,
     pub tokens: [Token; 2],
     pub rewards: Rewards,
@@ -966,6 +979,13 @@ pub struct Market {
     pub image: String,
     #[serde(default)]
     pub is_50_50_outcome: bool,
+}
+
+impl Market {
+    /// Select the signing contract for the outcome IDs in this response.
+    pub fn exchange(&self) -> crate::errors::Result<crate::orders::Exchange> {
+        crate::orders::Exchange::from_market_version(self.version.as_deref())
+    }
 }
 
 /// Token information within a market
@@ -1527,6 +1547,9 @@ impl BalanceAllowanceParams {
 pub enum AssetType {
     COLLATERAL,
     CONDITIONAL,
+    /// Exchange V3 position. Pass its ID in [`BalanceAllowanceParams::token_id`].
+    #[allow(non_camel_case_types)]
+    CONDITIONAL_V2,
 }
 
 impl std::fmt::Display for AssetType {
@@ -1534,6 +1557,7 @@ impl std::fmt::Display for AssetType {
         match self {
             AssetType::COLLATERAL => write!(f, "COLLATERAL"),
             AssetType::CONDITIONAL => write!(f, "CONDITIONAL"),
+            AssetType::CONDITIONAL_V2 => write!(f, "CONDITIONAL-V2"),
         }
     }
 }

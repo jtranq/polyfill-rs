@@ -41,6 +41,10 @@ async fn stream_is_lazy_serial_and_rotates_ids_every_five_seconds() {
     let mut stream = client.trading_heartbeats().unwrap();
     assert!(!first.matched_async().await);
     assert!(client.trading_heartbeats().is_err());
+    assert!(client
+        .for_exchange(crate::Exchange::V3)
+        .trading_heartbeats()
+        .is_err());
     assert!(client.post_heartbeat("").await.is_err());
     assert_eq!(stream.next().await.unwrap().unwrap(), "id-a");
     pause();

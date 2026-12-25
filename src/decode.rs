@@ -287,6 +287,8 @@ pub struct RawTradeResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct RawMarketResponse {
+    #[serde(default)]
+    pub version: Option<String>,
     pub condition_id: String,
     pub tokens: [RawToken; 2],
     pub active: bool,
@@ -441,6 +443,7 @@ impl Decoder<Market> for RawMarketResponse {
         ];
 
         Ok(Market {
+            version: self.version.clone(),
             condition_id: self.condition_id.clone(),
             tokens,
             rewards: crate::types::Rewards {
