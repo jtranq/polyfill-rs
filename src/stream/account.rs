@@ -134,11 +134,13 @@ impl Ledger {
             if trade.trader_side.is_none() {
                 trade.trader_side.clone_from(&old.trader_side);
             }
+            trade.matchtime = trade.matchtime.or(old.matchtime);
             if trade.match_time_micro.is_none() {
                 trade.match_time_micro.clone_from(&old.match_time_micro);
             }
             if trade.status == old.status
                 && trade.maker_orders == old.maker_orders
+                && trade.matchtime == old.matchtime
                 && trade.match_time_micro == old.match_time_micro
                 && trade.taker_order_id == old.taker_order_id
                 && trade.transaction_hash == old.transaction_hash

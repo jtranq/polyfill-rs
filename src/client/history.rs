@@ -106,11 +106,20 @@ impl ClobClient {
             });
         }
         let response = request.query(&[("next_cursor", cursor)]).send().await?;
-        let page = Self::ensure_success(response)
+        // reqwest reports both incomplete bodies and invalid JSON as decode errors.
+        // Only decode once we know the HTTP transfer completed.
+        let body = Self::ensure_success(response)
             .await?
-            .json::<HistoryPage<T>>()
+            .bytes()
             .await
-            .map_err(|e| PolyfillError::parse(format!("Invalid history page: {e}"), None))?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    PolyfillError::from(error)
+                } else {
+                    PolyfillError::network("Reading account history failed", error)
+                }
+            })?;
+        let page: HistoryPage<T> = serde_json::from_slice(&body)?;
         if page.next_cursor.trim().is_empty() || page.next_cursor == cursor {
             return Err(PolyfillError::parse("Invalid history continuation", None));
         }

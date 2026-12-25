@@ -138,3 +138,45 @@ async fn reject_cycles_and_incomplete_trade_records() {
         "preserved"
     );
 }
+
+#[tokio::test]
+async fn history_body_failures_distinguish_transport_timeout_and_malformed_json() {
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // The same partial JSON is either a broken transfer or a complete but invalid document.
+    for (length, stall, expected) in [
+        (40, false, "network"),
+        (40, true, "timeout"),
+        (1, false, "parse"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut c =
+            create_test_client_with_l2_auth(&format!("http://{}", listener.local_addr().unwrap()));
+        c.http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let (done, release) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            while !lines.next_line().await.unwrap().unwrap().is_empty() {}
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            if stall {
+                // Keep the incomplete body open until the request times out.
+                let _ = release.await;
+            }
+        });
+        let err = c.get_trades_page(None, None).await.unwrap_err();
+        let _ = done.send(());
+        server.await.unwrap();
+        assert_eq!(err.category(), expected, "{err:?}");
+        assert_eq!(err.is_retryable(), expected != "parse");
+    }
+}
