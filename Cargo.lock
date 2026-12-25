@@ -3429,8 +3429,9 @@ dependencies = [
 
 [[package]]
 name = "polymarket_client_sdk_v2"
-version = "0.6.0-canary.1"
-source = "git+https://github.com/Polymarket/rs-clob-client-v2?rev=8ba5008733c3c03e92041eef8b1cb8495dbed718#8ba5008733c3c03e92041eef8b1cb8495dbed718"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2936861fb4b7d559518cff7640293bbc9d29adce88714c90ff13422dee86e90"
 dependencies = [
  "alloy",
  "async-stream",
@@ -3455,6 +3456,7 @@ dependencies = [
  "sha1",
  "sha2",
  "strum_macros 0.28.0",
+ "tokio",
  "url",
  "uuid",
 ]
