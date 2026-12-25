@@ -1,5 +1,6 @@
 //! Read-only Gamma discovery and Data API v2 queries. No L2 credentials are sent.
 use super::*;
+use crate::types::null_as_default;
 use serde::Deserializer;
 use std::collections::HashSet;
 
@@ -7,16 +8,14 @@ use std::collections::HashSet;
 #[serde(rename_all = "camelCase")]
 pub struct GammaMarket {
     pub id: String,
-    pub slug: String,
-    pub question: String,
+    pub slug: Option<String>,
+    pub question: Option<String>,
     pub condition_id: Option<String>,
     pub version: Option<String>,
-    pub active: bool,
-    pub closed: bool,
-    #[serde(default)]
-    pub accepting_orders: bool,
-    #[serde(default)]
-    pub enable_order_book: bool,
+    pub active: Option<bool>,
+    pub closed: Option<bool>,
+    pub accepting_orders: Option<bool>,
+    pub enable_order_book: Option<bool>,
     #[serde(default, deserialize_with = "list")]
     pub outcomes: Vec<String>,
     #[serde(default, deserialize_with = "list")]
@@ -69,15 +68,15 @@ impl GammaMarket {
 #[derive(Debug, Deserialize)]
 pub struct GammaEvent {
     pub id: String,
-    pub title: String,
-    pub slug: String,
-    #[serde(default)]
+    pub title: Option<String>,
+    pub slug: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
     pub markets: Vec<GammaMarket>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct SearchResults {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub events: Vec<GammaEvent>,
     pub pagination: SearchPagination,
 }

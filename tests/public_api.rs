@@ -115,3 +115,43 @@ async fn search_maps_event_markets_and_pagination() {
     assert_eq!(page.events[0].markets[0].trading_ids().unwrap(), ["6", "7"]);
     mock.assert_async().await;
 }
+
+#[test]
+fn gamma_search_accepts_null_collections_and_fields() {
+    use polyfill_rs::client::public::SearchResults;
+
+    let pagination = json!({"hasMore": false, "totalResults": 0});
+    let empty: SearchResults = serde_json::from_value(json!({
+        "events": null, "pagination": pagination
+    }))
+    .unwrap();
+    assert!(empty.events.is_empty());
+
+    let page: SearchResults = serde_json::from_value(json!({
+        "events": [
+            {"id": "a", "title": null, "slug": null, "markets": null},
+            {"id": "b", "title": "Final", "markets": [
+                {"id": "1", "question": null, "slug": null, "active": null, "closed": null,
+                 "acceptingOrders": null, "enableOrderBook": null, "outcomes": null,
+                 "clobTokenIds": null, "positionIds": null},
+                {"id": "2", "question": "Winner?", "active": true, "closed": false,
+                 "outcomes": ["Yes", "No"], "clobTokenIds": ["6", "7"]}
+            ]}
+        ],
+        "pagination": {"hasMore": false, "totalResults": 2}
+    }))
+    .unwrap();
+    assert!(page.events[0].markets.is_empty());
+    assert!(page.events[0].title.is_none());
+    assert!(page.events[0].slug.is_none());
+    let markets = &page.events[1].markets;
+    assert!(markets[0].question.is_none());
+    assert!(markets[0].slug.is_none());
+    assert!(markets[0].active.is_none());
+    assert!(markets[0].closed.is_none());
+    assert!(markets[0].accepting_orders.is_none());
+    assert!(markets[0].enable_order_book.is_none());
+    assert!(markets[0].trading_ids().is_err());
+    assert_eq!(markets[1].question.as_deref(), Some("Winner?"));
+    assert_eq!(markets[1].trading_ids().unwrap(), ["6", "7"]);
+}

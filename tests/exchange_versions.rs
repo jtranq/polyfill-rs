@@ -1,5 +1,6 @@
 // Run with cargo test --test exchange_versions -- --ignored --nocapture
-use polyfill_rs::{ClientConfig, ClobClient, Exchange, OrderArgs, Side};
+use polyfill_rs::client::public::GammaMarket;
+use polyfill_rs::{ClientConfig, ClobClient, Exchange, OrderArgs, PolyfillError, Side};
 use rust_decimal_macros::dec;
 
 #[tokio::test]
@@ -11,12 +12,22 @@ async fn gamma_and_clob_agree_on_the_trading_ids() -> Result<(), Box<dyn std::er
     })?;
     let markets = client.gamma_markets(100, 0).await?;
     for exchange in [Exchange::V2, Exchange::V3] {
-        let gamma = markets
-            .iter()
-            .find(|m| {
-                m.accepting_orders && m.enable_order_book && m.exchange().ok() == Some(exchange)
-            })
-            .ok_or_else(|| format!("No active {exchange:?} market in sample"))?;
+        check_exchange(&client, &markets, exchange).await?;
+    }
+    Ok(())
+}
+
+async fn check_exchange(
+    client: &ClobClient,
+    markets: &[GammaMarket],
+    exchange: Exchange,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let candidates = markets.iter().filter(|m| {
+        m.accepting_orders == Some(true)
+            && m.enable_order_book == Some(true)
+            && m.exchange().ok() == Some(exchange)
+    });
+    'market: for gamma in candidates.take(5) {
         let ids = gamma.trading_ids()?;
         let condition = gamma
             .condition_id
@@ -32,7 +43,20 @@ async fn gamma_and_clob_agree_on_the_trading_ids() -> Result<(), Box<dyn std::er
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(&market.tokens[i].token_id, id);
             assert_eq!(&compact.t[i].t, id);
-            let book = trader.get_order_book(id).await?;
+        }
+        for id in ids {
+            // A market can lose its books before Gamma stops advertising it.
+            let book = match trader.get_order_book(id).await {
+                Err(PolyfillError::Api {
+                    status: 404,
+                    message,
+                    ..
+                }) if message.contains("No orderbook exists") => {
+                    eprintln!("No book for {condition} on {exchange:?}. Trying another market.");
+                    continue 'market;
+                },
+                result => result?,
+            };
             assert_eq!(book.market, condition);
             assert_eq!(&book.asset_id, id);
             let args = OrderArgs::new(id, dec!(0.5), dec!(10), Side::BUY);
@@ -40,8 +64,9 @@ async fn gamma_and_clob_agree_on_the_trading_ids() -> Result<(), Box<dyn std::er
             assert_eq!(&signed.token_id, id);
         }
         println!("{condition} matched both {exchange:?} outcomes");
+        return Ok(());
     }
-    Ok(())
+    Err(format!("No {exchange:?} market with both books in sample").into())
 }
 
 #[tokio::test]

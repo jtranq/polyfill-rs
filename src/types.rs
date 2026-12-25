@@ -806,7 +806,7 @@ impl PostOrder {
     }
 }
 
-fn null_as_default<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+pub(crate) fn null_as_default<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
