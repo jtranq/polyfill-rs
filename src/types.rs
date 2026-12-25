@@ -806,7 +806,7 @@ impl PostOrder {
     }
 }
 
-fn null_as_default<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
+pub(crate) fn null_as_default<'de, T: Deserialize<'de> + Default, D: serde::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<T, D::Error> {
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
@@ -1644,13 +1644,13 @@ pub struct PriceResponse {
 // PRICE HISTORY (ANALYTICS)
 // ============================================================================
 
-/// Time bucket for the `/prices-history` endpoint.
-///
-/// Note: this endpoint uses a confusing query parameter name (`market`) but expects an
-/// outcome asset id (`token_id` / `asset_id`) in **decimal string** form.
+/// Time window for the Data API’s `/v2/prices-history` endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PricesHistoryInterval {
+    /// The wire value `1m` means one month. For minute buckets set fidelity to 1.
+    #[deprecated(note = "Use OneMonth for the 1m window")]
     OneMinute,
+    OneMonth,
     OneHour,
     SixHours,
     OneDay,
@@ -1660,7 +1660,8 @@ pub enum PricesHistoryInterval {
 impl PricesHistoryInterval {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::OneMinute => "1m",
+            #[allow(deprecated)]
+            Self::OneMinute | Self::OneMonth => "1m",
             Self::OneHour => "1h",
             Self::SixHours => "6h",
             Self::OneDay => "1d",
@@ -1669,10 +1670,7 @@ impl PricesHistoryInterval {
     }
 }
 
-/// Raw response from `/prices-history`.
-///
-/// We intentionally keep `history` entries as `serde_json::Value` because the upstream API has
-/// no stable public schema here and currently may return empty history for many markets.
+/// Compatibility view of Data API points as `{"t": timestamp, "p": price}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PricesHistoryResponse {
     pub history: Vec<serde_json::Value>,

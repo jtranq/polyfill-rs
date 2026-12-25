@@ -37,6 +37,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 mod heartbeat;
+pub mod public;
 
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, MarketOrderArgs as ClientMarketOrderArgs};
@@ -119,6 +120,8 @@ fn extract_hostname(host: &str) -> Option<&str> {
 pub struct ClobClient {
     pub http_client: Client,
     pub base_url: String,
+    gamma_url: String,
+    data_url: String,
     chain_id: u64,
     exchange: Exchange,
     heartbeat_sender: Arc<tokio::sync::Mutex<()>>,
@@ -285,6 +288,8 @@ impl ClobClient {
         Self {
             http_client,
             base_url: host.to_string(),
+            gamma_url: "https://gamma-api.polymarket.com".into(),
+            data_url: "https://data-api.polymarket.com".into(),
             chain_id,
             exchange: Exchange::V2,
             heartbeat_sender: Default::default(),
@@ -652,90 +657,6 @@ impl ClobClient {
             .json::<BuilderFeeRateResponse>()
             .await
             .map_err(|e| PolyfillError::parse(format!("Failed to parse response: {e}"), None))
-    }
-
-    fn validate_prices_history_asset_id(asset_id: &str) -> Result<()> {
-        if asset_id.is_empty() {
-            return Err(PolyfillError::validation(
-                "asset_id is required (use the decimal token_id / asset_id)",
-            ));
-        }
-
-        // Common footgun: passing a condition id (0x...) instead of the decimal asset id.
-        if asset_id.starts_with("0x") || asset_id.starts_with("0X") {
-            return Err(PolyfillError::validation(
-                "`/prices-history` expects a decimal token_id/asset_id, not a hex condition_id",
-            ));
-        }
-
-        if !asset_id.as_bytes().iter().all(u8::is_ascii_digit) {
-            return Err(PolyfillError::validation(
-                "asset_id must be a decimal string (token_id / asset_id)",
-            ));
-        }
-
-        Ok(())
-    }
-
-    /// Get price history for a single outcome (`token_id` / `asset_id`) over a fixed interval.
-    ///
-    /// Important: the upstream API query parameter is named `market`, but it expects the
-    /// decimal outcome asset id (not the hex `condition_id`).
-    pub async fn get_prices_history_interval(
-        &self,
-        asset_id: &str,
-        interval: PricesHistoryInterval,
-        fidelity: Option<u32>,
-    ) -> Result<PricesHistoryResponse> {
-        Self::validate_prices_history_asset_id(asset_id)?;
-
-        let mut request = self
-            .http_client
-            .get(format!("{}/prices-history", self.base_url))
-            .query(&[("market", asset_id), ("interval", interval.as_str())]);
-
-        if let Some(fidelity) = fidelity {
-            request = request.query(&[("fidelity", fidelity)]);
-        }
-
-        let response = request.send().await?;
-        let response = Self::ensure_success(response).await?;
-
-        Ok(response.json::<PricesHistoryResponse>().await?)
-    }
-
-    /// Get price history for a single outcome (`token_id` / `asset_id`) over a timestamp range.
-    ///
-    /// `start_ts` and `end_ts` are Unix timestamps (seconds).
-    pub async fn get_prices_history_range(
-        &self,
-        asset_id: &str,
-        start_ts: u64,
-        end_ts: u64,
-        fidelity: Option<u32>,
-    ) -> Result<PricesHistoryResponse> {
-        Self::validate_prices_history_asset_id(asset_id)?;
-
-        if start_ts >= end_ts {
-            return Err(PolyfillError::validation(
-                "start_ts must be < end_ts for prices history",
-            ));
-        }
-
-        let mut request = self
-            .http_client
-            .get(format!("{}/prices-history", self.base_url))
-            .query(&[("market", asset_id)])
-            .query(&[("startTs", start_ts), ("endTs", end_ts)]);
-
-        if let Some(fidelity) = fidelity {
-            request = request.query(&[("fidelity", fidelity)]);
-        }
-
-        let response = request.send().await?;
-        let response = Self::ensure_success(response).await?;
-
-        Ok(response.json::<PricesHistoryResponse>().await?)
     }
 
     /// Reuse the minimum tick and negative risk flag for limit orders for up to
@@ -3409,14 +3330,14 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_prices_history_interval_success() {
         let mut server = Server::new_async().await;
-        let mock_response = r#"{"history":[{"t":1}]}"#;
+        let mock_response = r#"{"data":[{"timestamp":1,"price":0.57,"resolution_seconds":300}],"pagination":{"has_more":false}}"#;
 
         let mock = server
-            .mock("GET", "/prices-history")
+            .mock("GET", "/v2/prices-history")
             .match_query(Matcher::AllOf(vec![
-                Matcher::UrlEncoded("market".into(), "12345".into()),
+                Matcher::UrlEncoded("token_id".into(), "12345".into()),
                 Matcher::UrlEncoded("interval".into(), "1d".into()),
-                Matcher::UrlEncoded("fidelity".into(), "5".into()),
+                Matcher::UrlEncoded("bucket_seconds".into(), "300".into()),
             ]))
             .with_status(200)
             .with_header("content-type", "application/json")
@@ -3424,14 +3345,15 @@ mod tests {
             .create_async()
             .await;
 
-        let client = create_test_client(&server.url());
+        let client =
+            create_test_client(&server.url()).with_public_api_urls(&server.url(), &server.url());
         let response = client
             .get_prices_history_interval("12345", PricesHistoryInterval::OneDay, Some(5))
             .await
             .unwrap();
 
         mock.assert_async().await;
-        assert_eq!(response.history.len(), 1);
+        assert_eq!(response.history, vec![json!({"t":1,"p":0.57})]);
     }
 
     #[test]
