@@ -15,7 +15,8 @@ use metadata::{Cache, Snapshot, TokenCache};
 use std::sync::Arc;
 
 use crate::auth::{
-    create_l2_headers, create_l2_headers_with_body_bytes, ClientSigner, PreparedApiCredentials,
+    create_l2_headers, create_l2_headers_with_body_bytes, ClientSigner, OrderEndpoint,
+    PreparedApiCredentials,
 };
 use crate::errors::{PolyfillError, Result};
 use crate::http_config::{create_colocated_client, create_internet_client, prewarm_connections};
@@ -1298,8 +1299,9 @@ impl ClobClient {
 
     async fn submit_signed_orders<T: DeserializeOwned>(
         &self,
-        path: &str,
+        endpoint: OrderEndpoint,
         body: &impl Serialize,
+        count: usize,
     ) -> Result<T> {
         let signer = self
             .signer
@@ -1309,14 +1311,18 @@ impl ClobClient {
             .api_creds
             .as_ref()
             .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
-        // A signed order typically occupies 700–900 bytes. Reserve once for
-        // a single order and let larger batches grow as needed.
-        let mut bytes = Vec::with_capacity(1024);
+        // A typical signed order takes 700 to 900 bytes. Batches are capped at 15.
+        let mut bytes = Vec::with_capacity(1024 * count);
         serde_json::to_writer(&mut bytes, body)
             .map_err(|e| PolyfillError::parse(format!("Failed to serialize body: {e}"), None))?;
-        let request = self.http_client.post(format!("{}{path}", self.base_url));
         let response = api_creds
-            .order_request(request, signer.address(), path, bytes)
+            .order_request(
+                &self.http_client,
+                &self.base_url,
+                signer.address(),
+                endpoint,
+                bytes,
+            )?
             .send()
             .await?;
         Self::ensure_success(response)
@@ -1341,7 +1347,7 @@ impl ClobClient {
     ) -> Result<PostOrderResponse> {
         let body = self.order_payload(order, options.copied().unwrap_or_default())?;
         let mut result = self
-            .submit_signed_orders::<PostOrderResponse>("/order", &body)
+            .submit_signed_orders::<PostOrderResponse>(OrderEndpoint::Single, &body, 1)
             .await;
         if let Ok(response) = &mut result {
             if response.trading_restriction().is_some() {
@@ -1382,7 +1388,7 @@ impl ClobClient {
             .map(|(order, options)| self.order_payload(order, options))
             .collect::<Result<Vec<_>>>()?;
         let mut responses = match self
-            .submit_signed_orders::<Vec<PostOrderResponse>>("/orders", &body)
+            .submit_signed_orders::<Vec<PostOrderResponse>>(OrderEndpoint::Batch, &body, body.len())
             .await
         {
             Ok(responses) => responses,
@@ -2629,6 +2635,32 @@ mod tests {
                 defer_exec: true,
             },
         )
+    }
+
+    #[tokio::test]
+    async fn rotating_credentials_replaces_warmed_order_headers() {
+        let mut server = Server::new_async().await;
+        let mut client = create_test_client_with_l2_auth(&server.url());
+        for (key, pass) in [("test_key", "test_passphrase"), ("next_key", "next_pass")] {
+            let post = server.mock("POST", "/order")
+                .match_header("poly_api_key", key)
+                .match_header("poly_passphrase", pass)
+                .match_body(Matcher::PartialJson(json!({"owner": key})))
+                .with_body(r#"{"success":true,"orderID":"1","status":"live","makingAmount":"100","takingAmount":"250"}"#)
+                .create_async().await;
+            let (order, options) = batch_entry();
+            client.post_order(order, Some(&options)).await.unwrap();
+            post.assert_async().await;
+            if key == "test_key" {
+                client
+                    .set_api_creds(ApiCredentials {
+                        api_key: "next_key".into(),
+                        secret: "dGVzdA==".into(),
+                        passphrase: "next_pass".into(),
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     #[tokio::test]

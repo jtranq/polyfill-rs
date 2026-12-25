@@ -11,7 +11,7 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, sol, Eip712Domain, SolStruct};
 use base64::engine::Engine;
 use hmac::{Hmac, Mac};
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 use sha2::Sha256;
 use std::borrow::Cow;
@@ -36,6 +36,21 @@ pub trait HmacApiCredentials {
     fn decoded_secret_bytes(&self) -> Result<Cow<'_, [u8]>>;
 }
 
+pub(crate) enum OrderEndpoint {
+    Single,
+    Batch,
+}
+
+// Created without a body or signature. These vary even when the URL,
+// credentials and signer are the same.
+#[derive(Debug)]
+struct OrderTemplate {
+    origin: String,
+    address: Address,
+    url: reqwest::Url,
+    headers: reqwest::header::HeaderMap,
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedApiCredentials {
     credentials: ApiCredentials,
@@ -43,6 +58,8 @@ pub struct PreparedApiCredentials {
     order_mac: Hmac<Sha256>,
     key_header: HeaderValue,
     pass_header: HeaderValue,
+    single: OnceLock<Arc<OrderTemplate>>,
+    batch: OnceLock<Arc<OrderTemplate>>,
 }
 
 impl PreparedApiCredentials {
@@ -64,6 +81,8 @@ impl PreparedApiCredentials {
                 .map_err(|e| PolyfillError::crypto(format!("Invalid HMAC key: {e}")))?,
             key_header: sensitive(&credentials.api_key)?,
             pass_header: sensitive(&credentials.passphrase)?,
+            single: OnceLock::new(),
+            batch: OnceLock::new(),
             credentials,
             decoded_secret,
         })
@@ -73,11 +92,43 @@ impl PreparedApiCredentials {
     // are shared by clones and replaced together when credentials rotate.
     pub(crate) fn order_request(
         &self,
-        request: reqwest::RequestBuilder,
+        client: &reqwest::Client,
+        origin: &str,
         address: Address,
-        path: &str,
+        endpoint: OrderEndpoint,
         body: Vec<u8>,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<reqwest::RequestBuilder> {
+        let (cache, path) = match endpoint {
+            OrderEndpoint::Single => (&self.single, "/order"),
+            OrderEndpoint::Batch => (&self.batch, "/orders"),
+        };
+        // base_url and http_client are public and can change on a clone.
+        // Only reuse the static request for the same destination and signer.
+        let request = if let Some(template) = cache
+            .get()
+            .filter(|t| t.origin == origin && t.address == address)
+        {
+            let mut request = reqwest::Request::new(reqwest::Method::POST, template.url.clone());
+            *request.headers_mut() = template.headers.clone();
+            request
+        } else {
+            let request = client
+                .post(format!("{origin}{path}"))
+                .header(POLY_ADDR_HEADER, encode_prefixed(address.as_slice()))
+                .header(POLY_API_KEY_HEADER, self.key_header.clone())
+                .header(POLY_PASS_HEADER, self.pass_header.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .build()?;
+            if cache.get().is_none() {
+                let _ = cache.set(Arc::new(OrderTemplate {
+                    origin: origin.to_owned(),
+                    address,
+                    url: request.url().clone(),
+                    headers: request.headers().clone(),
+                }));
+            }
+            request
+        };
         let timestamp = get_current_unix_time_secs().to_string();
         let signature = hmac_signature(
             self.order_mac.clone(),
@@ -86,14 +137,10 @@ impl PreparedApiCredentials {
             path,
             Some(&body),
         );
-        request
-            .header(POLY_ADDR_HEADER, encode_prefixed(address.as_slice()))
-            .header(POLY_SIG_HEADER, signature)
-            .header(POLY_TS_HEADER, timestamp)
-            .header(POLY_API_KEY_HEADER, self.key_header.clone())
-            .header(POLY_PASS_HEADER, self.pass_header.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body)
+        Ok(reqwest::RequestBuilder::from_parts(client.clone(), request)
+            .header(HeaderName::from_static(POLY_SIG_HEADER), signature)
+            .header(HeaderName::from_static(POLY_TS_HEADER), timestamp)
+            .body(body))
     }
 
     pub fn credentials(&self) -> &ApiCredentials {
@@ -759,17 +806,34 @@ mod tests {
         })
         .unwrap();
         let http = reqwest::Client::new();
-        for path in ["/order", "/orders"] {
-            let body = br#"{"owner":"id", "salt":12}"#.to_vec();
+        let origin = "http://localhost";
+        for (endpoint, path, host, address, salt) in [
+            (OrderEndpoint::Single, "/order", origin, Address::ZERO, 12),
+            (OrderEndpoint::Batch, "/orders", origin, Address::ZERO, 13),
+            (OrderEndpoint::Single, "/order", origin, Address::ZERO, 14),
+            (OrderEndpoint::Batch, "/orders", origin, Address::ZERO, 15),
+            (
+                OrderEndpoint::Single,
+                "/order",
+                "https://example.org/prefix",
+                Address::ZERO,
+                16,
+            ),
+            (
+                OrderEndpoint::Single,
+                "/order",
+                origin,
+                Address::repeat_byte(1),
+                17,
+            ),
+        ] {
+            let body = format!(r#"{{"owner":"id", "salt":{salt}}}"#).into_bytes();
             let req = creds
-                .order_request(
-                    http.post(format!("http://localhost{path}")),
-                    Address::ZERO,
-                    path,
-                    body.clone(),
-                )
+                .order_request(&http, host, address, endpoint, body.clone())
+                .unwrap()
                 .build()
                 .unwrap();
+            assert_eq!(req.url().as_str(), format!("{host}{path}"));
             let h = req.headers();
             let ts = h[POLY_TS_HEADER].to_str().unwrap().parse().unwrap();
             assert_eq!(req.body().unwrap().as_bytes().unwrap(), body);
@@ -777,10 +841,7 @@ mod tests {
                 h[POLY_SIG_HEADER],
                 build_hmac_signature_bytes(b"test", ts, "POST", path, Some(&body)).unwrap()
             );
-            assert_eq!(
-                h[POLY_ADDR_HEADER],
-                encode_prefixed(Address::ZERO.as_slice())
-            );
+            assert_eq!(h[POLY_ADDR_HEADER], encode_prefixed(address.as_slice()));
             assert_eq!(h[POLY_API_KEY_HEADER], "id");
             assert_eq!(h[POLY_PASS_HEADER], "pass");
             assert!(h[POLY_PASS_HEADER].is_sensitive());
