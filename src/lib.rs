@@ -171,8 +171,8 @@ pub use crate::decode::Decoder;
 pub use crate::fill::{FillEngine, FillResult};
 #[cfg(feature = "stream")]
 pub use crate::stream::{
-    BookStreamEvent, MarketStream, ReconnectConfig, StreamManager, WebSocketBookApplier,
-    WebSocketStream,
+    AccountEvent, AccountSnapshot, BookStreamEvent, MarketStream, ReconnectConfig, StreamManager,
+    WebSocketBookApplier, WebSocketStream,
 };
 pub use crate::ws_hot_path::{WsBookApplyStats, WsBookUpdateProcessor};
 

@@ -1284,10 +1284,27 @@ pub struct EventMessage {
     pub description: String,
 }
 
-/// User trade execution message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One maker leg of an execution. A trade can match several orders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MakerFill {
+    pub order_id: String,
+    pub matched_amount: Decimal,
+    pub price: Decimal,
+    pub asset_id: String,
+    pub side: Option<Side>,
+    pub maker_address: Option<String>,
+    pub owner: Option<String>,
+}
+
+/// One execution with its settlement status. Upsert by trade ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TradeMessage {
     pub id: String,
+    pub taker_order_id: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub maker_orders: Vec<MakerFill>,
+    pub trader_side: Option<String>,
+    pub transaction_hash: Option<String>,
     pub market: String,
     pub asset_id: String,
     pub side: Side,
@@ -1315,8 +1332,25 @@ pub struct TradeMessage {
     pub timestamp: Option<u64>,
 }
 
+impl TradeMessage {
+    /// Quantity matched by this trade against a known order. The top-level
+    /// size is the taker's total. Each maker can fill a smaller quantity.
+    pub fn matched_size(&self, order_id: &str) -> Option<Decimal> {
+        if self.taker_order_id.as_deref() == Some(order_id) {
+            return Some(self.size);
+        }
+        let mut sizes = self
+            .maker_orders
+            .iter()
+            .filter(|m| m.order_id == order_id)
+            .map(|m| m.matched_amount);
+        let first = sizes.next()?;
+        sizes.try_fold(first, |a, b| a.checked_add(b))
+    }
+}
+
 /// User order update message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderMessage {
     pub id: String,
     pub market: String,
@@ -1478,6 +1512,7 @@ impl TradeParams {
 /// Open order information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenOrder {
+    #[serde(default, deserialize_with = "null_as_default")]
     pub associate_trades: Vec<String>,
     pub id: String,
     pub status: String,

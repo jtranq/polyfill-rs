@@ -4,8 +4,8 @@ use crate::book::OrderBookManager;
 use crate::errors::StreamErrorKind;
 use futures::stream::BoxStream;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const LIVENESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Events from [`WebSocketStream::reconnecting_books`].
 #[derive(Debug)]
@@ -24,6 +24,27 @@ pub enum BookStreamEvent {
         delay: Duration,
         error: PolyfillError,
     },
+}
+
+impl ReconnectConfig {
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.base_delay > self.max_delay
+            || !self.backoff_multiplier.is_finite()
+            || self.backoff_multiplier < 1.0
+            || Instant::now().checked_add(self.max_delay).is_none()
+        {
+            return Err(PolyfillError::validation("Invalid reconnect backoff"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn retry_delay(&self, attempt: u32) -> Duration {
+        let cfg = self;
+        let seconds =
+            cfg.base_delay.as_secs_f64() * cfg.backoff_multiplier.powf(f64::from(attempt));
+        let capped = seconds.min(cfg.max_delay.as_secs_f64());
+        Duration::from_secs_f64(capped * (0.5 + 0.5 * rand::random::<f64>()))
+    }
 }
 
 struct Session<'a> {
@@ -60,13 +81,7 @@ impl WebSocketStream {
                 "Provide a new market stream and nonempty asset IDs",
             ));
         }
-        if config.base_delay > config.max_delay
-            || !config.backoff_multiplier.is_finite()
-            || config.backoff_multiplier < 1.0
-            || Instant::now().checked_add(config.max_delay).is_none()
-        {
-            return Err(PolyfillError::validation("Invalid reconnect backoff"));
-        }
+        config.validate()?;
         for asset in &assets {
             books.get_or_create_book(asset)?;
             books.with_book_mut(asset, |book| {
@@ -99,7 +114,7 @@ impl WebSocketStream {
                     if session.attempts >= session.config.max_retries {
                         return Some((Err(error), None));
                     }
-                    let delay = session.retry_delay();
+                    let delay = session.config.retry_delay(session.attempts);
                     session.attempts += 1;
                     session.retry_at = Some(Instant::now() + delay);
                     let event = BookStreamEvent::Retrying {
@@ -116,14 +131,6 @@ impl WebSocketStream {
 }
 
 impl Session<'_> {
-    fn retry_delay(&self) -> Duration {
-        let cfg = &self.config;
-        let seconds =
-            cfg.base_delay.as_secs_f64() * cfg.backoff_multiplier.powf(f64::from(self.attempts));
-        let capped = seconds.min(cfg.max_delay.as_secs_f64());
-        Duration::from_secs_f64(capped * (0.5 + 0.5 * rand::random::<f64>()))
-    }
-
     async fn step(&mut self) -> Result<BookStreamEvent> {
         let Some(applier) = &mut self.active else {
             if let Some(when) = self.retry_at.take() {

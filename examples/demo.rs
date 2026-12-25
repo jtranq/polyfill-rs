@@ -620,6 +620,10 @@ impl PolyfillDemo {
             }),
             StreamMessage::Trade(TradeMessage {
                 id: "fill1".to_string(),
+                taker_order_id: Some("order1".into()),
+                maker_orders: vec![],
+                trader_side: Some("TAKER".into()),
+                transaction_hash: None,
                 market: "market1".to_string(),
                 asset_id: "12345".to_string(),
                 side: Side::BUY,

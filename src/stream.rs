@@ -3,6 +3,8 @@
 //! This module provides high-performance streaming capabilities for
 //! real-time market data and order updates.
 
+pub(crate) mod account;
+pub use account::{AccountEvent, AccountSnapshot};
 mod reconnect;
 pub use reconnect::BookStreamEvent;
 

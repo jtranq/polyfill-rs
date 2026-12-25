@@ -399,6 +399,32 @@ impl ClobClient {
         Ok(())
     }
 
+    /// Subscribe to this account and reconcile open orders and trades on each connection.
+    ///
+    /// `after` is the lower bound for the REST trade query in Unix seconds. Set it
+    /// before the earliest fill you need to recover. The stream keeps trade IDs
+    /// for its lifetime. Persist a checkpoint before starting a new session.
+    /// Keep polling to drive heartbeats and stop trading on a disconnection or error.
+    #[cfg(feature = "stream")]
+    pub fn reconnecting_account(
+        &self,
+        after: u64,
+        config: crate::ReconnectConfig,
+    ) -> Result<futures::stream::BoxStream<'_, Result<crate::AccountEvent>>> {
+        self.order_builder()?;
+        let auth = self
+            .api_creds
+            .as_ref()
+            .ok_or_else(|| PolyfillError::auth("API credentials not set"))?;
+        crate::stream::account::subscribe(
+            self,
+            "wss://ws-subscriptions-clob.polymarket.com/ws/user",
+            auth.credentials().clone(),
+            after,
+            config,
+        )
+    }
+
     /// Start background keep-alive to maintain warm connection
     /// Sends periodic lightweight requests to prevent connection drops
     pub async fn start_keepalive(&self, interval: std::time::Duration) {
