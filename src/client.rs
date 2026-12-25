@@ -4,6 +4,7 @@
 //! Polymarket, optimized for high-frequency trading environments.
 
 pub mod access;
+pub mod gamma;
 mod local_book;
 use crate::types::{MarketAmountUnit, MarketOrderInput};
 use local_book::MarketInputs;

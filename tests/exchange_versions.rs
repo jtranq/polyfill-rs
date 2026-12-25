@@ -102,3 +102,58 @@ async fn live_public_endpoints() -> Result<(), Box<dyn std::error::Error>> {
     }
     Err("No open positions in recent public trade sample".into())
 }
+
+#[tokio::test]
+#[ignore = "reads public Gamma listings"]
+async fn live_gamma_discovery() -> Result<(), Box<dyn std::error::Error>> {
+    use polyfill_rs::client::gamma::{EventFilters, MarketFilters};
+    let client = ClobClient::new(polyfill_rs::DEFAULT_BASE_URL);
+    let gamma = client.gamma();
+    let filter = MarketFilters {
+        limit: Some(5),
+        closed: Some(false),
+        order: Some("volume24hr"),
+        ascending: Some(false),
+        ..Default::default()
+    };
+    let first = gamma.markets(&filter, None).await?;
+    let cursor = first
+        .next_cursor
+        .as_deref()
+        .ok_or("No market continuation")?;
+    let next = gamma.markets(&filter, Some(cursor)).await?;
+    assert!(!next.markets.is_empty());
+    let market = first.markets.first().ok_or("No markets")?;
+    assert_eq!(gamma.market(market.id.parse()?).await?.id, market.id);
+    assert_eq!(
+        gamma
+            .market_by_slug(market.slug.as_deref().ok_or("No slug")?)
+            .await?
+            .id,
+        market.id
+    );
+    let events = gamma
+        .events(
+            &EventFilters {
+                closed: Some(false),
+                limit: Some(3),
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+    let event = events.events.first().ok_or("No events")?;
+    assert_eq!(gamma.event(event.id.parse()?).await?.id, event.id);
+    assert_eq!(
+        gamma
+            .event_by_slug(event.slug.as_deref().ok_or("No slug")?)
+            .await?
+            .id,
+        event.id
+    );
+    assert!(!gamma.tags(3, 0).await?.is_empty());
+    assert!(!gamma.series(3, 0).await?.is_empty());
+    assert!(!gamma.sports().await?.is_empty());
+    assert!(!gamma.teams(None, 3, 0).await?.is_empty());
+    Ok(())
+}

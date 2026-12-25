@@ -16,6 +16,20 @@ pub struct GammaMarket {
     pub closed: Option<bool>,
     pub accepting_orders: Option<bool>,
     pub enable_order_book: Option<bool>,
+    pub trading_eligible: Option<bool>,
+    pub archived: Option<bool>,
+    pub resolution_status: Option<String>,
+    pub uma_resolution_status: Option<String>,
+    pub end_date: Option<String>,
+    pub neg_risk: Option<bool>,
+    pub order_price_min_tick_size: Option<Decimal>,
+    pub order_min_size: Option<Decimal>,
+    #[serde(rename = "volume24hr")]
+    pub volume_24hr: Option<Decimal>,
+    pub volume_num: Option<Decimal>,
+    pub liquidity_num: Option<Decimal>,
+    #[serde(default, deserialize_with = "list")]
+    pub outcome_prices: Vec<String>,
     #[serde(default, deserialize_with = "list")]
     pub outcomes: Vec<String>,
     #[serde(default, deserialize_with = "list")]
@@ -66,8 +80,19 @@ impl GammaMarket {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GammaEvent {
     pub id: String,
+    pub active: Option<bool>,
+    pub closed: Option<bool>,
+    pub live: Option<bool>,
+    pub end_date: Option<String>,
+    pub volume: Option<Decimal>,
+    pub liquidity: Option<Decimal>,
+    #[serde(rename = "volume24hr")]
+    pub volume_24hr: Option<Decimal>,
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub tags: Vec<super::gamma::Tag>,
     pub title: Option<String>,
     pub slug: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -160,7 +185,9 @@ impl ClobClient {
         self
     }
 
-    async fn public_get<T: DeserializeOwned>(request: reqwest::RequestBuilder) -> Result<T> {
+    pub(super) async fn public_get<T: DeserializeOwned>(
+        request: reqwest::RequestBuilder,
+    ) -> Result<T> {
         let response = Self::ensure_success(request.send().await?).await?;
         Ok(response.json().await?)
     }

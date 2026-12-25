@@ -252,3 +252,124 @@ async fn token_allowance_refresh_preserves_json_responses() {
     assert_eq!(result, json!({"success":true}));
     update.assert_async().await;
 }
+
+#[tokio::test]
+async fn gamma_discovery_preserves_opaque_cursors_and_keeps_credentials_private() {
+    use crate::client::gamma::{EventFilters, MarketFilters};
+    let mut server = Server::new_async().await;
+    let c = create_test_client_with_l2_auth(&server.url())
+        .with_public_api_urls(&server.url(), "unused");
+    let events = server.mock("GET", "/events/keyset")
+        .match_header("poly_api_key",Matcher::Missing)
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("after_cursor".into(),"a+/=".into()),
+            Matcher::UrlEncoded("tag_slug".into(),"sports".into()),
+            Matcher::UrlEncoded("liquidity_min".into(),"123".into()),
+        ]))
+        .with_body(r#"{"events":[{"id":"2","tags":null,"title":null,"markets":[{"id":"3","outcomePrices":null,"volume24hr":null}]}],"next_cursor":null}"#)
+        .create_async().await;
+    let page = c
+        .gamma()
+        .events(
+            &EventFilters {
+                tag_slug: Some("sports"),
+                liquidity_min: Some(dec!(123)),
+                ..Default::default()
+            },
+            Some("a+/="),
+        )
+        .await
+        .unwrap();
+    assert!(page.events[0].markets[0].outcome_prices.is_empty());
+    assert!(page.next_cursor.is_none());
+    events.assert_async().await;
+    let markets = server
+        .mock("GET", "/markets/keyset")
+        .match_header("poly_signature", Matcher::Missing)
+        .match_query(Matcher::AllOf(vec![
+            Matcher::UrlEncoded("liquidity_num_min".into(), "1000".into()),
+            Matcher::UrlEncoded("condition_ids".into(), "abc".into()),
+        ]))
+        .with_body(r#"{"markets":null,"next_cursor":"token"}"#)
+        .create_async()
+        .await;
+    let page = c
+        .gamma()
+        .markets(
+            &MarketFilters {
+                liquidity_min: Some(dec!(1000)),
+                condition_id: Some("abc"),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(page.markets.is_empty());
+    assert_eq!(page.next_cursor.as_deref(), Some("token"));
+    markets.assert_async().await;
+    assert!(c.gamma().event_by_slug("..").await.is_err());
+    assert!(c
+        .gamma()
+        .markets(
+            &MarketFilters {
+                limit: Some(101),
+                ..Default::default()
+            },
+            None
+        )
+        .await
+        .is_err());
+    let slug = server
+        .mock("GET", "/markets/slug/a%2Fb%3Fx")
+        .with_body(r#"{"id":"2"}"#)
+        .create_async()
+        .await;
+    assert_eq!(c.gamma().market_by_slug("a/b?x").await.unwrap().id, "2");
+    slug.assert_async().await;
+}
+
+#[tokio::test]
+async fn prepared_outcome_pairs_the_correct_exchange_and_id() {
+    let mut s = Server::new_async().await;
+    let c = create_test_client_with_auth(&s.url());
+    let mut m: crate::client::gamma::GammaMarket = serde_json::from_value(json!({
+        "id":"3","version":"v2","outcomes":"[\"Yes\",\"No\"]","positionIds":["1","2"],
+        "clobTokenIds":["3","4"],"active":true,"closed":false,"acceptingOrders":true,
+        "enableOrderBook":true,"tradingEligible":true,"outcomePrices":"[\"0.4\",\"0.6\"]"
+    }))
+    .unwrap();
+    let tick = s
+        .mock("GET", "/tick-size?token_id=2")
+        .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+        .create_async()
+        .await;
+    let (trader, path) = m.prepare_outcome(&c, "No").await.unwrap();
+    tick.assert_async().await;
+    assert_eq!(
+        trader.get_exchange_address(),
+        c.for_exchange(Exchange::V3).get_exchange_address()
+    );
+    assert_eq!(path.token_id(), "2");
+    let signed = path
+        .create_limit_order(Side::BUY, dec!(0.5), dec!(10), None)
+        .unwrap();
+    assert_signature(&trader, &signed, Exchange::V3);
+    m.position_ids.clear();
+    assert!(m.trading_id("No").is_err());
+    m.version = None;
+    assert_eq!(m.trading_id("No").unwrap(), "4");
+    m.closed = Some(true);
+    assert!(matches!(
+        m.prepare_outcome(&c, "No").await,
+        Err(PolyfillError::Validation { .. })
+    ));
+    m.closed = Some(false);
+    m.trading_eligible = Some(false);
+    assert!(matches!(
+        m.prepare_outcome(&c, "No").await,
+        Err(PolyfillError::Validation { .. })
+    ));
+    m.outcomes[0] = "No".into();
+    assert!(m.trading_id("No").is_err());
+}
