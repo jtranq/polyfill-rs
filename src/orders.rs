@@ -1361,6 +1361,39 @@ mod tests {
     }
 
     #[test]
+    fn market_buys_match_signed_amounts_from_fine_tick_settlements() {
+        // These are the taker order inputs from matchOrders. The shares filled
+        // at the resting price can differ from the signed share amount.
+        for (exchange, amount, price, maker, taker) in [
+            // https://polygonscan.com/tx/0x824d898eb2767a6cb802463542763d49dc2a9fa5b63166f79bdc7af2f310c45c
+            (Exchange::V2, dec!(1.31), dec!(0.017), "1310000", "77058820"),
+            // https://polygonscan.com/tx/0xd0985e46adbf465a50790198ed92151ddfc6ca1de6203df9e44511b6e3e6de11
+            (Exchange::V3, dec!(6.59), dec!(0.507), "6590000", "12998020"),
+        ] {
+            let builder = test_builder().with_exchange(exchange);
+            let tick = dec!(0.001);
+            let path = builder
+                .prepare_order_path(137, "123", tick, false, None, None)
+                .unwrap();
+            let args = MarketOrderArgs::new("123", amount, Side::BUY, OrderType::FOK);
+            let options = CreateOrderOptions {
+                tick_size: Some(tick),
+                neg_risk: Some(false),
+            };
+            for order in [
+                builder
+                    .create_market_order(137, &args, price, &options)
+                    .unwrap(),
+                path.create_market_order(args.side, amount, price, args.order_type)
+                    .unwrap(),
+            ] {
+                assert_eq!(order.maker_amount, maker);
+                assert_eq!(order.taker_amount, taker);
+            }
+        }
+    }
+
+    #[test]
     fn signing_rejects_amounts_that_round_to_zero() {
         let builder = test_builder();
         let options = CreateOrderOptions {
