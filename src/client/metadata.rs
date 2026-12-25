@@ -78,6 +78,13 @@ struct Entry<T> {
     background: bool,
 }
 
+#[derive(Clone, Copy)]
+struct RefreshPolicy {
+    ttl: Duration,
+    ahead: Duration,
+    idle_timeout: Duration,
+}
+
 impl<T> Entry<T> {
     fn begin(&mut self, background: bool) -> Arc<Lookup<T>> {
         let pending = Arc::new(OnceCell::new());
@@ -87,15 +94,21 @@ impl<T> Entry<T> {
         pending
     }
 
-    fn due(&self, origin: &str, ttl: Duration, ahead: Duration) -> bool {
-        self.origin == origin
-            && self.last_used.is_some_and(|used| used.elapsed() < ttl)
-            && self.pending.strong_count() == 0
-            && !self.invalidated.load(Ordering::Acquire)
-            && self.cached.as_ref().is_some_and(|(start, _)| {
-                let age = start.elapsed();
-                age >= ttl.saturating_sub(ahead) && age < ttl
-            })
+    fn refresh_delay(&self, origin: &str, policy: RefreshPolicy, now: Instant) -> Option<Duration> {
+        if self.origin != origin
+            || now.duration_since(self.last_used?) >= policy.idle_timeout
+            || self.pending.strong_count() > 0
+            || self.invalidated.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        let age = now.duration_since(self.cached.as_ref()?.0);
+        // Preserve the original worker's cutoff. A longer idle window can
+        // catch up after a late wake, but foreground reads still check ttl.
+        if age >= policy.ttl && policy.idle_timeout <= policy.ttl {
+            return None;
+        }
+        Some((policy.ttl - policy.ahead).saturating_sub(age))
     }
 
     fn invalidate(&self) {
@@ -263,35 +276,81 @@ impl<T: Clone + PartialEq> Cache<T> {
         workers.next().await.expect("validated nonempty watch list")
     }
 
-    fn due_keys(&self, origin: &str, ttl: Duration, ahead: Duration) -> Vec<String> {
-        self.0
-            .lock()
-            .iter()
-            .filter(|(_, entry)| entry.due(origin, ttl, ahead))
-            .map(|(key, _)| key.clone())
-            .collect()
+    fn refresh_plan(&self, origin: &str, policy: RefreshPolicy) -> (Vec<Arc<str>>, Duration) {
+        let mut due = Vec::new();
+        let mut wait = policy.ahead / 2;
+        let entries = self.0.lock();
+        let now = Instant::now();
+        for (key, entry) in entries.iter() {
+            if let Some(delay) = entry.refresh_delay(origin, policy, now) {
+                if delay.is_zero() {
+                    due.push(Arc::from(key.as_str()));
+                } else {
+                    wait = wait.min(delay);
+                }
+            }
+        }
+        (due, wait)
+    }
+
+    async fn refresh_active<F: Future<Output = Result<T>>>(
+        &self,
+        origin: &str,
+        policy: RefreshPolicy,
+        field: &str,
+        fetch: impl Fn(Arc<str>) -> F,
+    ) {
+        let mut pending = FuturesUnordered::new();
+        loop {
+            let start = Instant::now();
+            let (due, wait) = self.refresh_plan(origin, policy);
+            for key in due {
+                if pending.len() == 4 {
+                    pending.next().await;
+                }
+                let fetch = &fetch;
+                pending.push(async move {
+                    if let Err(error) = self.refresh(origin, &key, policy, fetch(key.clone())).await
+                    {
+                        tracing::warn!(%error, token = %key, field, "Metadata refresh failed");
+                    }
+                });
+            }
+            // Drive outstanding requests during the wait. A slow response must
+            // not consume another token's lead time while a slot is free.
+            let sleep = tokio::time::sleep(
+                wait.saturating_sub(start.elapsed())
+                    .max(Duration::from_millis(1)),
+            );
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    _ = &mut sleep => break,
+                    _ = pending.next(), if !pending.is_empty() => {}
+                }
+            }
+        }
     }
 
     async fn refresh(
         &self,
         origin: &str,
         key: &str,
-        ttl: Duration,
-        ahead: Duration,
+        policy: RefreshPolicy,
         fetch: impl Future<Output = Result<T>>,
     ) -> Result<()> {
         let lookup = {
             let mut entries = self.0.lock();
-            // Recheck after waiting for a concurrency slot. Never recreate an
-            // invalidated entry or promote idle tokens in the LRU.
-            let Some(entry) = entries.peek_mut(key).filter(|e| e.due(origin, ttl, ahead)) else {
+            // Recheck after waiting for a slot. Never reinsert an invalidated
+            // entry or let a speculative read keep an idle token active.
+            let Some(entry) = entries.peek_mut(key).filter(|e| {
+                e.refresh_delay(origin, policy, Instant::now()) == Some(Duration::ZERO)
+            }) else {
                 return Ok(());
             };
             entry.begin(true)
         };
-        // An expired foreground reader may join us. Do not let it consume a
-        // response that has already outlived its own cache lifetime.
-        self.resolve(key, lookup, timed_refresh(ttl, fetch))
+        self.resolve(key, lookup, timed_refresh(policy.ttl, fetch))
             .await
             .map(|_| ())
     }
@@ -365,13 +424,47 @@ impl super::ClobClient {
     /// Requests start up to this far ahead of expiry. On failure the affected
     /// entry and prepared paths are invalidated. No read extends the deadline.
     pub async fn run_metadata_refresh(&self, refresh_ahead: Duration) -> Result<()> {
+        self.run_metadata_refresh_with_idle_timeout(refresh_ahead, self.order_metadata_ttl)
+            .await
+    }
+
+    /// Keep recently traded tokens warm across pauses without maintaining a watch list.
+    /// For example, a five-second idle timeout keeps refreshing each field for five
+    /// seconds after a limit order uses it. The metadata lifetime still defaults
+    /// to one second. Only foreground lookups reset the idle timer.
+    ///
+    /// Run this future instead of [`Self::run_metadata_refresh`]. Each endpoint
+    /// has up to four requests in flight. Dropping the future cancels the work.
+    pub async fn run_metadata_refresh_with_idle_timeout(
+        &self,
+        refresh_ahead: Duration,
+        idle_timeout: Duration,
+    ) -> Result<()> {
         self.validate_refresh_lead(refresh_ahead)?;
-        let mut timer = tokio::time::interval((refresh_ahead / 2).max(Duration::from_millis(1)));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            timer.tick().await;
-            self.refresh_active_metadata(refresh_ahead).await;
+        if idle_timeout.is_zero() {
+            return Err(PolyfillError::validation(
+                "Metadata idle timeout must be positive",
+            ));
         }
+        let policy = RefreshPolicy {
+            ttl: self.order_metadata_ttl,
+            ahead: refresh_ahead,
+            idle_timeout,
+        };
+        let cache = &self.order_metadata;
+        let origin = &self.base_url;
+        let ticks = cache
+            .ticks
+            .refresh_active(origin, policy, "tick size", |key| async move {
+                self.fetch_tick_size(&key).await
+            });
+        let risks = cache
+            .risks
+            .refresh_active(origin, policy, "negative risk", |key| async move {
+                self.fetch_neg_risk(&key).await
+            });
+        tokio::join!(ticks, risks);
+        Ok(())
     }
 
     fn validate_refresh_lead(&self, ahead: Duration) -> Result<()> {
@@ -422,51 +515,6 @@ impl super::ClobClient {
         tokio::try_join!(tick, risk)?;
         Ok(())
     }
-
-    async fn refresh_active_metadata(&self, ahead: Duration) {
-        let ttl = self.order_metadata_ttl;
-        let origin = &self.base_url;
-        let cache = &self.order_metadata;
-        let ticks = cache.ticks.due_keys(origin, ttl, ahead);
-        let risks = cache.risks.due_keys(origin, ttl, ahead);
-        let tick_reads = async {
-            let mut pending = FuturesUnordered::new();
-            for key in ticks {
-                if pending.len() == 4 {
-                    pending.next().await;
-                }
-                pending.push(async move {
-                    let result = cache
-                        .ticks
-                        .refresh(origin, &key, ttl, ahead, self.fetch_tick_size(&key))
-                        .await;
-                    if let Err(error) = result {
-                        tracing::warn!(%error, token = key, "Tick size refresh failed");
-                    }
-                });
-            }
-            while pending.next().await.is_some() {}
-        };
-        let risk_reads = async {
-            let mut pending = FuturesUnordered::new();
-            for key in risks {
-                if pending.len() == 4 {
-                    pending.next().await;
-                }
-                pending.push(async move {
-                    let result = cache
-                        .risks
-                        .refresh(origin, &key, ttl, ahead, self.fetch_neg_risk(&key))
-                        .await;
-                    if let Err(error) = result {
-                        tracing::warn!(%error, token = key, "Negative risk refresh failed");
-                    }
-                });
-            }
-            while pending.next().await.is_some() {}
-        };
-        tokio::join!(tick_reads, risk_reads);
-    }
 }
 
 // Preserve the HTTP error category and retry hints for every waiter. Errors
@@ -509,6 +557,11 @@ mod tests {
     const TTL: Duration = Duration::from_secs(1);
 
     const AHEAD: Duration = Duration::from_millis(200);
+    const POLICY: RefreshPolicy = RefreshPolicy {
+        ttl: TTL,
+        ahead: AHEAD,
+        idle_timeout: TTL,
+    };
 
     #[tokio::test(start_paused = true)]
     async fn hits_do_not_wait_for_background_reads_but_expired_orders_join_them() {
@@ -517,12 +570,15 @@ mod tests {
             .get("host", "123", TTL, async { Ok(1) })
             .await
             .unwrap();
-        assert!(cache.due_keys("host", TTL, AHEAD).is_empty());
+        assert!(cache.refresh_plan("host", POLICY).0.is_empty());
         tokio::time::advance(TTL - AHEAD).await;
-        assert_eq!(cache.due_keys("host", TTL, AHEAD), ["123"]);
+        assert_eq!(
+            cache.refresh_plan("host", POLICY).0,
+            [Arc::<str>::from("123")]
+        );
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut read =
-            Box::pin(cache.refresh("host", "123", TTL, AHEAD, async { Ok(rx.await.unwrap()) }));
+            Box::pin(cache.refresh("host", "123", POLICY, async { Ok(rx.await.unwrap()) }));
         assert!(futures::poll!(&mut read).is_pending());
         let hit = cache
             .get("host", "123", TTL, async { panic!("must hit") })
@@ -530,7 +586,7 @@ mod tests {
             .unwrap();
         assert_eq!(hit.value, 1);
         cache
-            .refresh("host", "123", TTL, AHEAD, async { panic!("duplicate") })
+            .refresh("host", "123", POLICY, async { panic!("duplicate") })
             .await
             .unwrap();
         tokio::time::advance(AHEAD).await;
@@ -550,8 +606,7 @@ mod tests {
             .await
             .unwrap();
         tokio::time::advance(TTL - AHEAD).await;
-        let mut refresh =
-            Box::pin(cache.refresh("host", "123", TTL, AHEAD, std::future::pending()));
+        let mut refresh = Box::pin(cache.refresh("host", "123", POLICY, std::future::pending()));
         assert!(futures::poll!(&mut refresh).is_pending());
         tokio::time::advance(AHEAD).await;
         let mut order = Box::pin(cache.get("host", "123", TTL, async { panic!("must join") }));
@@ -578,7 +633,7 @@ mod tests {
             .unwrap();
         tokio::time::advance(TTL - AHEAD).await;
         assert!(cache
-            .refresh("host", "123", TTL, AHEAD, async { Err(changed()) })
+            .refresh("host", "123", POLICY, async { Err(changed()) })
             .await
             .is_err());
         assert!(old.value().is_err());
@@ -589,11 +644,11 @@ mod tests {
         tokio::time::advance(TTL - AHEAD).await;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut read =
-            Box::pin(cache.refresh("host", "123", TTL, AHEAD, async { Ok(rx.await.unwrap()) }));
+            Box::pin(cache.refresh("host", "123", POLICY, async { Ok(rx.await.unwrap()) }));
         assert!(futures::poll!(&mut read).is_pending());
         cache.invalidate("123");
         cache
-            .refresh("host", "123", TTL, AHEAD, async { panic!("removed") })
+            .refresh("host", "123", POLICY, async { panic!("removed") })
             .await
             .unwrap();
         tx.send(3).unwrap();
@@ -622,9 +677,12 @@ mod tests {
         assert!(futures::poll!(&mut worker).is_pending());
         tokio::time::advance(TTL - AHEAD).await;
         assert!(futures::poll!(&mut worker).is_pending());
-        assert!(cache.due_keys(&url, TTL, AHEAD).is_empty());
+        assert!(cache.refresh_plan(&url, POLICY).0.is_empty());
         drop(worker);
-        assert_eq!(cache.due_keys(&url, TTL, AHEAD), ["123"]);
+        assert_eq!(
+            cache.refresh_plan(&url, POLICY).0,
+            [Arc::<str>::from("123")]
+        );
     }
 
     #[tokio::test]
@@ -650,13 +708,16 @@ mod tests {
         tokio::time::pause();
         tokio::time::advance(TTL - AHEAD).await;
         tokio::time::resume();
-        client.refresh_active_metadata(AHEAD).await;
+        let mut worker = Box::pin(client.run_metadata_refresh(AHEAD));
+        wait_for_refresh(&client, &mut worker).await;
+        drop(worker);
         tokio::time::pause();
         tokio::time::advance(TTL - AHEAD).await;
         assert!(client
             .order_metadata
             .ticks
-            .due_keys(&client.base_url, TTL, AHEAD)
+            .refresh_plan(&client.base_url, POLICY)
+            .0
             .is_empty());
         tokio::time::resume();
         client
@@ -690,6 +751,127 @@ mod tests {
                 }
             } => {}
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_active_tokens_do_not_block_the_next_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let client = ClobClient::new(&origin);
+        let cache = &client.order_metadata.ticks;
+        for key in ["123", "456"] {
+            cache
+                .get(&origin, key, TTL, async { Ok(Decimal::ONE) })
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_millis(25)).await;
+        }
+        tokio::time::advance(Duration::from_millis(700)).await;
+        let mut worker = Box::pin(client.run_metadata_refresh(AHEAD));
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(cache), 0);
+        // First request stays pending. The next token is due only 25 ms later.
+        tokio::time::advance(Duration::from_millis(51)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(cache), 1);
+        tokio::time::advance(Duration::from_millis(25)).await;
+        assert!(futures::poll!(&mut worker).is_pending());
+        assert_eq!(in_flight(cache), 2);
+        drop(worker);
+        assert_eq!(in_flight(cache), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn longer_idle_window_never_extends_the_lifetime_of_a_value() {
+        let cache = Cache::default();
+        let policy = RefreshPolicy {
+            idle_timeout: 2 * TTL,
+            ..POLICY
+        };
+        cache
+            .get("host", "123", TTL, async { Ok(1) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        cache
+            .refresh("host", "123", policy, async { Ok(2) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        // Only the longer idle window permits this second refresh.
+        assert!(cache.refresh_plan("host", POLICY).0.is_empty());
+        assert_eq!(
+            cache.refresh_plan("host", policy).0,
+            [Arc::<str>::from("123")]
+        );
+        cache
+            .refresh("host", "123", policy, async { Ok(3) })
+            .await
+            .unwrap();
+        tokio::time::advance(TTL - AHEAD).await;
+        assert!(cache.refresh_plan("host", policy).0.is_empty());
+        cache
+            .refresh("host", "123", policy, async {
+                panic!("past idle deadline")
+            })
+            .await
+            .unwrap();
+        tokio::time::advance(AHEAD).await;
+        let result = cache
+            .get("host", "123", TTL, async { Ok(4) })
+            .await
+            .unwrap();
+        assert_eq!(result.value, 4);
+    }
+
+    #[tokio::test]
+    async fn an_order_between_bursts_hits_both_refreshed_fields() {
+        let mut server = mockito::Server::new_async().await;
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .expect(3)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .expect(3)
+            .create_async()
+            .await;
+        let client = ClobClient::from_config(crate::ClientConfig {
+            base_url: server.url(),
+            private_key: Some("12".repeat(32)),
+            ..Default::default()
+        })
+        .unwrap();
+        let args = crate::OrderArgs::new(
+            "123",
+            rust_decimal_macros::dec!(0.50),
+            Decimal::TEN,
+            crate::Side::BUY,
+        );
+        assert!(client
+            .run_metadata_refresh_with_idle_timeout(AHEAD, Duration::ZERO)
+            .await
+            .is_err());
+        let mut worker = Box::pin(client.run_metadata_refresh_with_idle_timeout(AHEAD, TTL * 3));
+        assert!(futures::poll!(&mut worker).is_pending());
+        client.create_order(&args, None).await.unwrap();
+        for _ in 0..2 {
+            tokio::time::pause();
+            tokio::time::advance(TTL - AHEAD).await;
+            tokio::time::resume();
+            wait_for_refresh(&client, &mut worker).await;
+        }
+        drop(worker);
+        tokio::time::pause();
+        tokio::time::advance(TTL / 2).await;
+        tokio::time::resume();
+        // More than two seconds since the first trade. No fourth GET is needed.
+        client.create_order(&args, None).await.unwrap();
+        tick.assert_async().await;
+        risk.assert_async().await;
     }
 
     #[tokio::test]
