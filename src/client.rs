@@ -38,6 +38,7 @@ use std::time::Duration;
 
 mod heartbeat;
 pub mod public;
+pub mod rewards;
 
 // Re-export types for compatibility
 pub use crate::types::{ApiCredentials as ApiCreds, MarketOrderArgs as ClientMarketOrderArgs};
