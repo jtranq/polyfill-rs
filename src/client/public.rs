@@ -115,6 +115,24 @@ pub struct SearchPagination {
 
 #[derive(Debug, Deserialize)]
 pub struct Position {
+    /// For closed positions this can differ from the queried wallet.
+    pub proxy_wallet: Option<String>,
+    pub total_size: Option<Decimal>,
+    pub entry_cost_usdc: Option<Decimal>,
+    pub entry_fees_usdc: Option<Decimal>,
+    pub total_cost_usdc: Option<Decimal>,
+    pub total_pnl: Option<Decimal>,
+    pub percent_pnl: Option<Decimal>,
+    pub percent_realized_pnl: Option<Decimal>,
+    pub negative_risk: Option<bool>,
+    pub archived: Option<bool>,
+    pub event_id: Option<String>,
+    pub slug: Option<String>,
+    pub event_slug: Option<String>,
+    pub outcome_index: Option<u32>,
+    pub opposite_token_id: Option<String>,
+    pub first_entry_at: Option<u64>,
+    pub last_event_at: Option<u64>,
     pub token_id: String,
     pub condition_id: String,
     pub title: String,
@@ -232,18 +250,15 @@ impl ClobClient {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<Page<Position>> {
-        if user.parse::<alloy_primitives::Address>().is_err() || limit == 0 {
-            return Err(PolyfillError::validation(
-                "Provide a wallet address and a positive limit",
-            ));
-        }
-        let req = self
-            .http_client
-            .get(format!("{}/v2/positions", self.data_url))
-            .query(&[("user", user)])
-            .query(&[("limit", limit)])
-            .query(&[("cursor", cursor)]);
-        Self::public_get(req).await
+        self.data()
+            .positions(
+                &super::data::PositionFilters {
+                    user: Some(user),
+                    ..Default::default()
+                },
+                super::data::PageRequest { limit, cursor },
+            )
+            .await
     }
 
     fn validate_prices_history_asset_id(asset_id: &str) -> Result<()> {

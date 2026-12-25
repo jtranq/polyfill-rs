@@ -4,6 +4,7 @@
 set -euo pipefail
 
 status=0
+cargo test --locked --test data_analytics -- --ignored --exact live_data_api || status=1
 cargo test --locked --test exchange_versions --test prices_history_integration_tests \
     --no-fail-fast -- --ignored --nocapture --test-threads=1 || status=1
 cargo test --locked --test ws_integration_tests -- \

@@ -217,12 +217,8 @@ pub(crate) fn subscribe<'a>(
                         return Some((Err(error), None));
                     }
                     let mut delay = config.retry_delay(session.attempts);
-                    if let PolyfillError::RateLimit {
-                        retry_after: Some(wait),
-                        ..
-                    } = &error
-                    {
-                        delay = delay.max(*wait);
+                    if let Some(wait) = error.server_retry_after() {
+                        delay = delay.max(wait);
                     }
                     session.attempts += 1;
                     session.retry_at = Instant::now().checked_add(delay);

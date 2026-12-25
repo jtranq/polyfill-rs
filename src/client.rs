@@ -39,6 +39,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod data;
 mod heartbeat;
 pub mod history;
 pub mod public;
@@ -227,7 +228,12 @@ impl ClobClient {
                 retry_after,
             })
         } else {
-            Err(PolyfillError::api(status.as_u16(), message))
+            Err(PolyfillError::Api {
+                status: status.as_u16(),
+                message,
+                error_code: None,
+                retry_after,
+            })
         }
     }
 
