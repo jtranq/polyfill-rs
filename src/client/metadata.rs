@@ -384,6 +384,7 @@ fn lookup_error(error: Arc<PolyfillError>) -> PolyfillError {
         Err(shared) => shared,
     };
     match error.as_ref() {
+        restriction @ TradingRestricted { .. } => restriction.clone(),
         Validation { message, field } => Validation {
             message: message.clone(),
             field: field.clone(),

@@ -187,6 +187,38 @@ impl ClobClient {
         if truncated {
             message.push_str(" [truncated]");
         }
+        // A generic gateway error gives no evidence that submission was rejected.
+        let trading_request = matches!(
+            response.url().path().rsplit('/').next(),
+            Some("order" | "orders" | "cancel-all" | "cancel-market-orders")
+        );
+        if trading_request && status == reqwest::StatusCode::TOO_EARLY {
+            return Err(PolyfillError::TradingRestricted {
+                status: status.as_u16(),
+                restriction: crate::TradingRestriction::Restarting,
+                retry_after,
+                message,
+            });
+        }
+        if trading_request && status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            if let Ok(body) = serde_json::from_str::<Value>(&excerpt) {
+                if let Some(restriction) = crate::TradingRestriction::from_response(
+                    body["code"].as_str(),
+                    body["error"].as_str().unwrap_or_default(),
+                ) {
+                    return Err(PolyfillError::TradingRestricted {
+                        status: status.as_u16(),
+                        restriction,
+                        retry_after: retry_after.or_else(|| {
+                            body["retry_after_seconds"]
+                                .as_u64()
+                                .map(Duration::from_secs)
+                        }),
+                        message,
+                    });
+                }
+            }
+        }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
             Err(PolyfillError::RateLimit {
                 message,
@@ -1321,9 +1353,15 @@ impl ClobClient {
         options: Option<&PostOrderOptions>,
     ) -> Result<PostOrderResponse> {
         let body = self.order_payload(order, options.copied().unwrap_or_default())?;
-        let result = self
+        let mut result = self
             .submit_signed_orders::<PostOrderResponse>("/order", &body)
             .await;
+        if let Ok(response) = &mut result {
+            if response.trading_restriction().is_some() {
+                response.success = false;
+                return result;
+            }
+        }
         // A rejection can mean the server's tick or fees changed. Never retry a POST.
         if matches!(
             &result,
@@ -1356,7 +1394,7 @@ impl ClobClient {
             .into_iter()
             .map(|(order, options)| self.order_payload(order, options))
             .collect::<Result<Vec<_>>>()?;
-        let responses = match self
+        let mut responses = match self
             .submit_signed_orders::<Vec<PostOrderResponse>>("/orders", &body)
             .await
         {
@@ -1383,8 +1421,11 @@ impl ClobClient {
                 None,
             ));
         }
-        for (item, response) in body.iter().zip(&responses) {
-            if !response.success {
+        for (item, response) in body.iter().zip(&mut responses) {
+            // The documented batch response can pair a restriction with success=true.
+            if response.trading_restriction().is_some() {
+                response.success = false;
+            } else if !response.success {
                 self.order_rejected(&item.order.token_id);
             }
         }
@@ -2643,6 +2684,7 @@ pub type PolyfillClient = ClobClient;
 mod tests {
     mod exchange;
     mod local_book;
+    mod restrictions;
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
     use crate::types::{
         CreateOrderOptions, OrderType, PostOrderOptions, PricesHistoryInterval, RfqCreateQuote,

@@ -7,6 +7,29 @@
 use std::time::Duration;
 use thiserror::Error;
 
+/// Restrictions reported by the matching engine. A cancel-only market
+/// and fully disabled trading can return the same response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradingRestriction {
+    Restarting,
+    PostOnly,
+    TradingDisabled,
+}
+
+impl TradingRestriction {
+    pub(crate) fn from_response(code: Option<&str>, message: &str) -> Option<Self> {
+        if code == Some("post_only_mode")
+            || message == "post-only mode: only post-only orders and cancels are allowed"
+        {
+            Some(Self::PostOnly)
+        } else if message == "trading is disabled" {
+            Some(Self::TradingDisabled)
+        } else {
+            None
+        }
+    }
+}
+
 /// Main error type for the Polymarket client
 #[derive(Error, Debug)]
 pub enum PolyfillError {
@@ -24,6 +47,15 @@ pub enum PolyfillError {
         status: u16,
         message: String,
         error_code: Option<String>,
+    },
+
+    /// A definite restriction. No order has been replayed.
+    #[error("Trading restricted ({restriction:?}): {message}")]
+    TradingRestricted {
+        status: u16,
+        restriction: TradingRestriction,
+        retry_after: Option<Duration>,
+        message: String,
     },
 
     /// Authentication/authorization errors
@@ -145,6 +177,9 @@ impl PolyfillError {
     /// Check if this error is retryable
     pub fn is_retryable(&self) -> bool {
         match self {
+            Self::TradingRestricted { restriction, .. } => {
+                *restriction == TradingRestriction::Restarting
+            },
             PolyfillError::Network { .. } => true,
             PolyfillError::Api { status, .. } => {
                 // 5xx errors are typically retryable
@@ -162,9 +197,12 @@ impl PolyfillError {
         }
     }
 
-    /// Get suggested retry delay
+    /// For trading restrictions this returns the server delay, if supplied.
+    /// Only retry a definite restart rejection. Use bounded exponential
+    /// backoff when the exchange supplied no delay. Never replay an ambiguous POST.
     pub fn retry_delay(&self) -> Option<Duration> {
         match self {
+            Self::TradingRestricted { retry_after, .. } => *retry_after,
             PolyfillError::Network { .. } => Some(Duration::from_millis(100)),
             PolyfillError::Api { status, .. } => {
                 if *status >= 500 {
@@ -200,6 +238,7 @@ impl PolyfillError {
         match self {
             PolyfillError::Network { .. } => "network",
             PolyfillError::Api { .. } => "api",
+            Self::TradingRestricted { .. } => "trading_restricted",
             PolyfillError::Auth { .. } => "auth",
             PolyfillError::Order { .. } => "order",
             PolyfillError::MarketData { .. } => "market_data",
@@ -375,6 +414,17 @@ impl From<tokio_tungstenite::tungstenite::Error> for PolyfillError {
 impl Clone for PolyfillError {
     fn clone(&self) -> Self {
         match self {
+            Self::TradingRestricted {
+                status,
+                restriction,
+                retry_after,
+                message,
+            } => Self::TradingRestricted {
+                status: *status,
+                restriction: *restriction,
+                retry_after: *retry_after,
+                message: message.clone(),
+            },
             PolyfillError::Network { message, source: _ } => PolyfillError::Network {
                 message: message.clone(),
                 source: None,
