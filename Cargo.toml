@@ -32,7 +32,7 @@ dotenvy = "0.15"
 alloy-primitives = "1"
 alloy-sol-types = { version = "1", features = ["eip712-serde", "json"] }
 alloy-signer = { version = "1", features = ["eip712"] }
-alloy-signer-local = { version = "1.4", features = ["eip712"] }
+alloy-signer-local = { version = "1.4.2", features = ["eip712"] }
 
 # Numeric types
 rust_decimal = { version = "1.36", features = ["serde-with-str"] }
