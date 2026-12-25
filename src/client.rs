@@ -38,6 +38,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
+pub mod data;
 mod heartbeat;
 pub mod public;
 pub mod rewards;
