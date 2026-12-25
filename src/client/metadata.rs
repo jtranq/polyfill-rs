@@ -724,6 +724,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "stream")]
     #[tokio::test]
     async fn a_book_gap_invalidates_only_the_affected_token() {
         use crate::{OrderBookManager, WebSocketStream, WsBookUpdateProcessor};

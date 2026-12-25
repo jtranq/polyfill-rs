@@ -3,7 +3,7 @@
 //! # Features
 //!
 //! - **High-performance order book management** with optimized data structures
-//! - **Real-time market data streaming** with WebSocket support
+//! - **Real-time market data streaming** with the default `stream` feature
 //! - **Trade execution simulation** with slippage protection
 //! - **Detailed error handling** with specific error types
 //! - **Rate limiting and retry logic** for robust API interactions
@@ -169,6 +169,7 @@ pub use crate::errors::{PolyfillError, Result};
 pub use crate::book::{OrderBook as OrderBookImpl, OrderBookManager};
 pub use crate::decode::Decoder;
 pub use crate::fill::{FillEngine, FillResult};
+#[cfg(feature = "stream")]
 pub use crate::stream::{
     BookStreamEvent, MarketStream, ReconnectConfig, StreamManager, WebSocketBookApplier,
     WebSocketStream,
@@ -188,6 +189,7 @@ pub mod errors;
 pub mod fill;
 pub mod http_config;
 pub mod orders;
+#[cfg(feature = "stream")]
 pub mod stream;
 pub mod types;
 pub mod utils;

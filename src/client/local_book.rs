@@ -34,10 +34,12 @@ pub struct PreparedMarketOrderPath {
 }
 
 impl ClobClient {
-    /// Read trading rules once from `GET /book`. Prepare after subscribing
-    /// with [`crate::WebSocketStream::with_order_metadata`]. A tick change,
-    /// disconnect, gap, conflicting metadata or explicit invalidation requires
-    /// a new path. Refresh explicitly when minimum sizes may have changed.
+    /// Read trading rules once from `GET /book`. Prepare after subscribing.
+    /// Use `WebSocketStream::with_order_metadata` with the built-in feed.
+    /// For a custom feed, call [`Self::invalidate_order_metadata`] on tick
+    /// changes, gaps or disconnects. Prepare a new path after invalidation
+    /// or conflicting metadata. Refresh explicitly when minimum sizes may
+    /// have changed.
     pub async fn prepare_market_order_path(
         &self,
         token_id: &str,

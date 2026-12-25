@@ -32,6 +32,9 @@ jobs:
     - name: Check formatting
       run: cargo fmt --all -- --check
 
+    - name: Check all targets without the WebSocket transport
+      run: cargo check --locked --no-default-features --all-targets
+
     - name: Run clippy
       run: cargo clippy --lib --bins --tests --benches --all-features -- -D warnings && cargo clippy --example benchmark_with_keepalive --example demo --example final_benchmark --example http2_tuning_benchmark --example performance_benchmark --example quick_demo --example snipe --example orderbook -- -D warnings
 
