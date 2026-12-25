@@ -832,6 +832,22 @@ pub struct PostOrderResponse {
     pub trade_ids: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub error_msg: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(
+        default,
+        rename = "retry_after_seconds",
+        alias = "retryAfterSeconds",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub retry_after_seconds: Option<u64>,
+}
+
+impl PostOrderResponse {
+    /// A batch can include rejected entries even when the request succeeded.
+    pub fn trading_restriction(&self) -> Option<crate::TradingRestriction> {
+        crate::TradingRestriction::from_response(self.code.as_deref(), &self.error_msg)
+    }
 }
 
 /// Typed response from cancel endpoints.

@@ -163,7 +163,7 @@ pub use crate::orders::Exchange;
 pub use crate::types::OrderArgs;
 
 // Re-export error types
-pub use crate::errors::{PolyfillError, Result};
+pub use crate::errors::{PolyfillError, Result, TradingRestriction};
 
 // Re-export advanced components
 pub use crate::book::{OrderBook as OrderBookImpl, OrderBookManager};
