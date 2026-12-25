@@ -117,11 +117,11 @@ pub struct ContractConfig {
 /// Order builder for creating and signing orders
 #[derive(Clone)]
 pub struct OrderBuilder {
-    exchange: Exchange,
     signer: PrivateKeySigner,
     signer_address: Address,
     signer_checksum: String,
     sig_type: SigType,
+    exchange: Exchange,
     funder: Address,
     funder_checksum: String,
 }
@@ -397,11 +397,11 @@ impl OrderBuilder {
         let funder_checksum = funder.to_checksum(None);
 
         OrderBuilder {
-            exchange: Exchange::V2,
             signer,
             signer_address,
             signer_checksum,
             sig_type,
+            exchange: Exchange::V2,
             funder,
             funder_checksum,
         }
