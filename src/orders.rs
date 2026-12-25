@@ -531,7 +531,7 @@ impl OrderBuilder {
         Self::price_from_best(
             positions.iter().rev().map(|l| (l.price, l.size)),
             amount_to_match,
-            side,
+            side.into(),
             order_type,
         )
     }
@@ -539,16 +539,16 @@ impl OrderBuilder {
     pub(crate) fn price_from_best(
         levels: impl Iterator<Item = (Decimal, Decimal)>,
         amount_to_match: Decimal,
-        side: Side,
+        unit: crate::types::MarketAmountUnit,
         order_type: OrderType,
     ) -> Result<Decimal> {
         let mut sum = Decimal::ZERO;
         let mut last_price = None;
 
         for (price, size) in levels {
-            sum += match side {
-                Side::BUY => size * price,
-                Side::SELL => size,
+            sum += match unit {
+                crate::types::MarketAmountUnit::Collateral => size * price,
+                crate::types::MarketAmountUnit::Shares => size,
             };
             last_price = Some(price);
             if sum >= amount_to_match {
@@ -579,14 +579,16 @@ impl OrderBuilder {
         self.create_market_order_with_min_size(chain_id, order_args, price, options, Decimal::ZERO)
     }
 
-    pub(crate) fn create_market_order_with_min_size(
+    pub(crate) fn create_market_order_with_min_size<'a>(
         &self,
         chain_id: u64,
-        order_args: &MarketOrderArgs,
+        request: impl Into<crate::types::MarketOrderInput<'a>>,
         price: Decimal,
         options: &CreateOrderOptions,
         min_order_size: Decimal,
     ) -> Result<SignedOrderRequest> {
+        let request = request.into();
+        let order_args = request.args;
         if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -600,13 +602,24 @@ impl OrderBuilder {
 
         validate_price(price, tick_size)?;
         validate_price_limit(order_args, price)?;
-        let (maker_amount, taker_amount) = self.get_market_order_amounts(
-            order_args.side,
-            order_args.amount,
-            price,
-            &round_config,
-            min_order_size,
-        )?;
+        let (maker_amount, taker_amount) = if request.unit == crate::types::MarketAmountUnit::Shares
+            && order_args.side == Side::BUY
+        {
+            if order_args.amount < min_order_size {
+                return Err(PolyfillError::validation(
+                    "Share size is below min_order_size",
+                ));
+            }
+            self.get_order_amounts(Side::BUY, order_args.amount, price, &round_config)?
+        } else {
+            self.get_market_order_amounts(
+                order_args.side,
+                order_args.amount,
+                price,
+                &round_config,
+                min_order_size,
+            )?
+        };
 
         self.build_signed_order(
             order_args.token_id.clone(),

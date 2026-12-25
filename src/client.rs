@@ -4,6 +4,7 @@
 //! Polymarket, optimized for high-frequency trading environments.
 
 mod local_book;
+use crate::types::{MarketAmountUnit, MarketOrderInput};
 use local_book::MarketInputs;
 pub use local_book::PreparedMarketOrderPath;
 pub(crate) mod metadata;
@@ -1112,12 +1113,13 @@ impl ClobClient {
     /// negative risk. A buy with a balance also looks up fees for the book's market.
     /// Price limits must be exact multiples of the tick size. The final share count
     /// must meet the book's minimum after fees and rounding.
-    pub async fn create_market_order(
+    pub async fn create_market_order<'a>(
         &self,
-        order_args: &MarketOrderArgs,
+        order_args: impl Into<MarketOrderInput<'a>>,
         options: Option<&CreateOrderOptions>,
     ) -> Result<SignedOrderRequest> {
-        let order_args = self.market_args(order_args)?;
+        let request = order_args.into();
+        let order_args = self.market_args(request)?;
         let book = self.get_order_book(&order_args.token_id).await?;
         if book.asset_id != order_args.token_id {
             return Err(PolyfillError::validation(
@@ -1132,11 +1134,12 @@ impl ClobClient {
         let market_price = crate::orders::OrderBuilder::price_from_best(
             levels.iter().rev().map(|l| (l.price, l.size)),
             order_args.amount,
-            order_args.side,
+            request.unit,
             order_args.order_type,
         )?;
         self.sign_market_order(
             order_args,
+            request.unit,
             options,
             &MarketInputs::from(&book),
             market_price,
@@ -1145,8 +1148,21 @@ impl ClobClient {
         .await
     }
 
-    fn market_args(&self, order_args: &MarketOrderArgs) -> Result<MarketOrderArgs> {
+    fn market_args(&self, request: MarketOrderInput<'_>) -> Result<MarketOrderArgs> {
         self.order_builder()?;
+        let order_args = request.args;
+        if request.unit == MarketAmountUnit::Shares && order_args.side == Side::BUY {
+            if order_args.user_usdc_balance.is_some() {
+                return Err(PolyfillError::validation(
+                    "A share buy cannot also specify user_usdc_balance",
+                ));
+            }
+            if order_args.amount <= Decimal::ZERO || order_args.amount.normalize().scale() > 2 {
+                return Err(PolyfillError::validation(
+                    "Share size must be positive with at most two decimal places",
+                ));
+            }
+        }
         if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -1164,6 +1180,7 @@ impl ClobClient {
     async fn sign_market_order(
         &self,
         mut order_args: MarketOrderArgs,
+        unit: MarketAmountUnit,
         options: Option<&CreateOrderOptions>,
         book: &MarketInputs,
         market_price: Decimal,
@@ -1223,7 +1240,10 @@ impl ClobClient {
         recheck()?;
         self.order_builder()?.create_market_order_with_min_size(
             self.chain_id,
-            &order_args,
+            MarketOrderInput {
+                args: &order_args,
+                unit,
+            },
             price,
             &create_order_options,
             book.min_order_size,
@@ -1413,17 +1433,23 @@ impl ClobClient {
     }
 
     /// Create and post a market order in one call.
-    pub async fn create_and_post_market_order(
+    pub async fn create_and_post_market_order<'a>(
         &self,
-        order_args: &MarketOrderArgs,
+        order_args: impl Into<MarketOrderInput<'a>>,
         create_options: Option<&CreateOrderOptions>,
         post_options: Option<&PostOrderOptions>,
     ) -> Result<PostOrderResponse> {
+        let order_args = order_args.into();
         let post_options = post_options.copied().unwrap_or(PostOrderOptions {
-            order_type: order_args.order_type,
+            order_type: order_args.args.order_type,
             post_only: false,
             defer_exec: false,
         });
+        if post_options.order_type != order_args.args.order_type {
+            return Err(PolyfillError::validation(
+                "Market order policies must match",
+            ));
+        }
         let order = self.create_market_order(order_args, create_options).await?;
         self.post_order(order, Some(&post_options)).await
     }

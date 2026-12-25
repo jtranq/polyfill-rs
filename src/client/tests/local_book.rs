@@ -293,3 +293,120 @@ async fn refreshing_market_rules_replaces_the_previous_path_in_one_read() {
         .unwrap();
     updated.assert_async().await;
 }
+
+#[tokio::test]
+async fn share_buys_walk_shares_on_both_books_and_preserve_the_fill_policy() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url());
+    let mut market = market_order_book();
+    market["asks"] = json!([{"price":"0.60","size":"3"},{"price":"0.50","size":"5"}]);
+    let books = OrderBookManager::new(1);
+    let mut update = snapshot();
+    update.asks = serde_json::from_value(market["asks"].clone()).unwrap();
+    books.apply_book_update(&update).unwrap();
+    let book = server
+        .mock("GET", "/book?token_id=123")
+        .with_body(market.to_string())
+        .expect(2)
+        .create_async()
+        .await;
+    let path = client.prepare_market_order_path("123").await.unwrap();
+    let mut args = MarketOrderArgs::new("123", dec!(5), Side::BUY, OrderType::FOK);
+    let rest = client
+        .create_market_order(args.in_shares(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        (rest.maker_amount.as_str(), rest.taker_amount.as_str()),
+        ("2500000", "5000000")
+    );
+    args.amount = dec!(6);
+    let live = client
+        .create_market_order_from_book(&path, &books, args.in_shares(), AGE)
+        .await
+        .unwrap();
+    assert_eq!(
+        (live.maker_amount.as_str(), live.taker_amount.as_str()),
+        ("3600000", "6000000")
+    );
+    args.amount = dec!(10);
+    assert!(client
+        .create_market_order_from_book(&path, &books, args.in_shares(), AGE)
+        .await
+        .is_err());
+    args.order_type = OrderType::FAK;
+    let post = server
+        .mock("POST", "/order")
+        .match_body(Matcher::PartialJson(json!({
+            "order":{"makerAmount":"6000000","takerAmount":"10000000"},"orderType":"FAK"
+        })))
+        .with_body(r#"{"success":true,"orderID":"1","status":"live","makingAmount":"1","takingAmount":"1"}"#)
+        .create_async()
+        .await;
+    client
+        .create_and_post_market_order_from_book(&path, &books, args.in_shares(), AGE)
+        .await
+        .unwrap();
+    book.assert_async().await;
+    post.assert_async().await;
+}
+
+#[tokio::test]
+async fn explicit_price_uses_only_prepared_rules_and_obeys_bounds() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url()).for_exchange(crate::Exchange::V3);
+    let book = server
+        .mock("GET", "/book?token_id=123")
+        .expect(1)
+        .with_body(market_order_book().to_string())
+        .create_async()
+        .await;
+    let path = client.prepare_market_order_path("123").await.unwrap();
+    let mut args = MarketOrderArgs::new("123", dec!(10), Side::BUY, OrderType::FOK);
+    args.price_limit = Some(dec!(0.55));
+    let price = dec!(0.50);
+    let order = client
+        .create_market_order_at_price(&path, &args, price)
+        .await
+        .unwrap();
+    assert_eq!(order.taker_amount, "20000000");
+    let post = server
+        .mock("POST", "/order")
+        .match_body(Matcher::PartialJson(json!({
+            "order":{"makerAmount":"5000000","takerAmount":"10000000"},"orderType":"FOK"
+        })))
+        .with_body(r#"{"success":true,"orderID":"1","status":"live","makingAmount":"1","takingAmount":"1"}"#)
+        .create_async()
+        .await;
+    client
+        .create_and_post_market_order_at_price(&path, args.in_shares(), price)
+        .await
+        .unwrap();
+    for p in [dec!(0.501), dec!(0.56)] {
+        assert!(client
+            .create_market_order_at_price(&path, args.in_shares(), p)
+            .await
+            .is_err());
+    }
+    for n in [dec!(0.9), dec!(1.001), dec!(-1)] {
+        args.amount = n;
+        assert!(client
+            .create_market_order_at_price(&path, args.in_shares(), price)
+            .await
+            .is_err());
+    }
+    args.amount = dec!(5);
+    args.user_usdc_balance = Some(dec!(1));
+    assert!(client
+        .create_market_order_at_price(&path, args.in_shares(), price)
+        .await
+        .is_err());
+    args.user_usdc_balance = None;
+    client.invalidate_order_metadata("123");
+    assert!(client
+        .create_market_order_at_price(&path, args.in_shares(), price)
+        .await
+        .is_err());
+    book.assert_async().await;
+    post.assert_async().await;
+}
