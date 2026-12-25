@@ -32,11 +32,9 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-polyfill-rs = "0.7.0"
+polyfill-rs = "0.8.0"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
-
-For Exchange V3 or native signing, use `polyfill-rs = { git = "https://github.com/jtranq/polyfill-rs", branch = "main" }` in place of `polyfill-rs = "0.7.0"`.
 
 Replace your imports:
 
