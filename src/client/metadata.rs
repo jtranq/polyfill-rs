@@ -468,15 +468,7 @@ fn lookup_error(error: Arc<PolyfillError>) -> PolyfillError {
             message: message.clone(),
             field: field.clone(),
         },
-        Api {
-            status,
-            message,
-            error_code,
-        } => Api {
-            status: *status,
-            message: message.clone(),
-            error_code: error_code.clone(),
-        },
+        api @ Api { .. } => api.clone(),
         RateLimit {
             message,
             retry_after,

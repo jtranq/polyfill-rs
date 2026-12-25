@@ -47,6 +47,8 @@ pub enum PolyfillError {
         status: u16,
         message: String,
         error_code: Option<String>,
+        /// Server delay from the HTTP `Retry-After` header, when present.
+        retry_after: Option<Duration>,
     },
 
     /// A definite restriction. No order has been replayed.
@@ -197,6 +199,16 @@ impl PolyfillError {
         }
     }
 
+    /// Only the server's explicit delay, without the local retry defaults.
+    pub(crate) fn server_retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Api { retry_after, .. }
+            | Self::RateLimit { retry_after, .. }
+            | Self::TradingRestricted { retry_after, .. } => *retry_after,
+            _ => None,
+        }
+    }
+
     /// For trading restrictions this returns the server delay, if supplied.
     /// Only retry a definite restart rejection. Use bounded exponential
     /// backoff when the exchange supplied no delay. Never replay an ambiguous POST.
@@ -204,13 +216,11 @@ impl PolyfillError {
         match self {
             Self::TradingRestricted { retry_after, .. } => *retry_after,
             PolyfillError::Network { .. } => Some(Duration::from_millis(100)),
-            PolyfillError::Api { status, .. } => {
-                if *status >= 500 {
-                    Some(Duration::from_millis(500))
-                } else {
-                    None
-                }
-            },
+            Self::Api {
+                status: 500..=599,
+                retry_after,
+                ..
+            } => retry_after.or(Some(Duration::from_millis(500))),
             PolyfillError::Timeout { .. } => Some(Duration::from_millis(50)),
             PolyfillError::RateLimit { retry_after, .. } => {
                 retry_after.or(Some(Duration::from_secs(1)))
@@ -270,6 +280,7 @@ impl PolyfillError {
             status,
             message: message.into(),
             error_code: None,
+            retry_after: None,
         }
     }
 
@@ -433,10 +444,12 @@ impl Clone for PolyfillError {
                 status,
                 message,
                 error_code,
+                retry_after,
             } => PolyfillError::Api {
                 status: *status,
                 message: message.clone(),
                 error_code: error_code.clone(),
+                retry_after: *retry_after,
             },
             PolyfillError::Auth { message, kind } => PolyfillError::Auth {
                 message: message.clone(),

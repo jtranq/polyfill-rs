@@ -282,3 +282,58 @@ async fn reject_invalid_scopes_before_requesting_data() {
         assert!(matches!(e, PolyfillError::Validation { .. }));
     }
 }
+
+#[tokio::test]
+async fn unavailable_preserves_retry_after_for_callers_and_retries() {
+    use polyfill_rs::retry::{with_retry, RetryConfig};
+    use std::time::Duration;
+
+    let mut server = Server::new_async().await;
+    let c = client(&server);
+    let unavailable = server
+        .mock("GET", "/v2/value")
+        .match_query(param("user", USER))
+        .with_status(503)
+        .with_header("Retry-After", "30")
+        .with_body(r#"{"code":"request_timeout","retryable":true}"#)
+        .expect(1)
+        .create_async()
+        .await;
+    let error = c.data().portfolio_value(USER, &[]).await.unwrap_err();
+    unavailable.assert_async().await;
+    assert!(matches!(error, PolyfillError::Api { status: 503, .. }));
+    assert!(error.is_retryable());
+    let wait = Duration::from_secs(30);
+    assert_eq!(error.retry_delay(), Some(wait));
+    assert_eq!(error.clone().retry_delay(), Some(wait));
+
+    // A short local backoff must not override the server's minimum wait.
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let mut first = Some(error);
+    with_retry(&RetryConfig::default(), || {
+        std::future::ready(match first.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        })
+    })
+    .await
+    .unwrap();
+    assert!(start.elapsed() >= wait);
+}
+
+#[tokio::test]
+async fn unavailable_without_a_usable_header_keeps_the_default_delay() {
+    use std::time::Duration;
+    for header in [None, Some("not-a-date")] {
+        let mut server = Server::new_async().await;
+        let mut response = server.mock("GET", "/v2/oi").with_status(503);
+        if let Some(value) = header {
+            response = response.with_header("Retry-After", value);
+        }
+        let mock = response.create_async().await;
+        let error = client(&server).data().open_interest(&[]).await.unwrap_err();
+        mock.assert_async().await;
+        assert_eq!(error.retry_delay(), Some(Duration::from_millis(500)));
+    }
+}

@@ -349,7 +349,7 @@ pub mod retry {
         }
     }
 
-    /// Retry a future with exponential backoff
+    /// Retry with exponential backoff. An explicit `Retry-After` can exceed `max_delay`.
     pub async fn with_retry<F, Fut, T>(config: &RetryConfig, mut operation: F) -> Result<T>
     where
         F: FnMut() -> Fut,
@@ -377,7 +377,12 @@ pub mod retry {
                         delay
                     };
 
-                    sleep(actual_delay).await;
+                    // Jitter and the local backoff cap must not shorten Retry-After.
+                    let wait = actual_delay.max(err.server_retry_after().unwrap_or_default());
+                    if tokio::time::Instant::now().checked_add(wait).is_none() {
+                        return Err(err);
+                    }
+                    sleep(wait).await;
 
                     // Exponential backoff
                     delay = std::cmp::min(

@@ -232,7 +232,12 @@ impl ClobClient {
                 retry_after,
             })
         } else {
-            Err(PolyfillError::api(status.as_u16(), message))
+            Err(PolyfillError::Api {
+                status: status.as_u16(),
+                message,
+                error_code: None,
+                retry_after,
+            })
         }
     }
 
