@@ -1,7 +1,6 @@
 // Run with cargo test --test exchange_versions -- --ignored --nocapture
 use polyfill_rs::{ClientConfig, ClobClient, Exchange, OrderArgs, Side};
 use rust_decimal_macros::dec;
-use serde_json::Value;
 
 #[tokio::test]
 #[ignore = "reads public Gamma and CLOB data and signs locally with a test key"]
@@ -10,44 +9,25 @@ async fn gamma_and_clob_agree_on_the_trading_ids() -> Result<(), Box<dyn std::er
         private_key: Some("22".repeat(32)),
         ..ClientConfig::default()
     })?;
-    let markets: Vec<Value> = client
-        .http_client
-        .get("https://gamma-api.polymarket.com/markets")
-        .query(&[
-            ("active", "true"),
-            ("closed", "false"),
-            ("order", "volume24hr"),
-            ("ascending", "false"),
-            ("limit", "100"),
-        ])
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-
-    for (version, exchange) in [("v1", Exchange::V2), ("v2", Exchange::V3)] {
+    let markets = client.gamma_markets(100, 0).await?;
+    for exchange in [Exchange::V2, Exchange::V3] {
         let gamma = markets
             .iter()
             .find(|m| {
-                m["version"] == version
-                    && m["acceptingOrders"] == true
-                    && m["enableOrderBook"] == true
+                m.accepting_orders && m.enable_order_book && m.exchange().ok() == Some(exchange)
             })
-            .ok_or_else(|| format!("No active {version} market in sample"))?;
-        let ids: [String; 2] = match exchange {
-            Exchange::V2 => {
-                serde_json::from_str(gamma["clobTokenIds"].as_str().ok_or("missing token IDs")?)?
-            },
-            Exchange::V3 => serde_json::from_value(gamma["positionIds"].clone())?,
-        };
-        let condition = gamma["conditionId"]
-            .as_str()
+            .ok_or_else(|| format!("No active {exchange:?} market in sample"))?;
+        let ids = gamma.trading_ids()?;
+        let condition = gamma
+            .condition_id
+            .as_deref()
             .ok_or("missing condition ID")?;
         let market = client.get_market(condition).await?;
         let compact = client.get_clob_market_info(condition).await?;
         assert_eq!(market.exchange()?, exchange);
         assert_eq!(compact.exchange()?, exchange);
+        assert_eq!(market.tokens.len(), ids.len());
+        assert_eq!(compact.t.len(), ids.len());
         let trader = client.for_exchange(market.exchange()?);
         for (i, id) in ids.iter().enumerate() {
             assert_eq!(&market.tokens[i].token_id, id);
@@ -61,5 +41,19 @@ async fn gamma_and_clob_agree_on_the_trading_ids() -> Result<(), Box<dyn std::er
         }
         println!("{condition} matched both {exchange:?} outcomes");
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "public Gamma and Data API requests"]
+async fn live_public_endpoints() -> Result<(), Box<dyn std::error::Error>> {
+    let c = ClobClient::new(polyfill_rs::DEFAULT_BASE_URL);
+    let rows = c.gamma_markets(100, 0).await?;
+    assert!(!rows.is_empty());
+    let results = c.search_events("bitcoin", 1, 2).await?;
+    assert!(!results.events.is_empty());
+    let _page = c
+        .get_positions("0x1111111111111111111111111111111111111111", 1, None)
+        .await?;
     Ok(())
 }
