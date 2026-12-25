@@ -9,8 +9,8 @@ use crate::auth::{
 };
 use crate::errors::{PolyfillError, Result};
 use crate::types::{
-    decimal_to_price_exact, is_price_tick_aligned, CreateOrderOptions, MarketOrderArgs, OrderArgs,
-    OrderType, Side, SignedOrderRequest,
+    decimal_to_price_exact, is_price_tick_aligned, CreateOrderOptions, MarketOrderArgs,
+    MarketOrderInput, OrderArgs, OrderType, Side, SignedOrderRequest,
 };
 use alloy_primitives::{keccak256, Address, B256, U256};
 use alloy_signer_local::PrivateKeySigner;
@@ -568,11 +568,12 @@ impl OrderBuilder {
         }
     }
 
-    /// Create a market order
-    pub fn create_market_order(
+    /// Build a market order at a supplied price. Buys spend collateral by
+    /// default. Pass [`MarketOrderArgs::in_shares`] to buy a share quantity.
+    pub fn create_market_order<'a>(
         &self,
         chain_id: u64,
-        order_args: &MarketOrderArgs,
+        order_args: impl Into<MarketOrderInput<'a>>,
         price: Decimal,
         options: &CreateOrderOptions,
     ) -> Result<SignedOrderRequest> {
@@ -582,26 +583,19 @@ impl OrderBuilder {
     pub(crate) fn create_market_order_with_min_size<'a>(
         &self,
         chain_id: u64,
-        order_args: impl Into<crate::types::MarketOrderInput<'a>>
-            + std::ops::Deref<Target = MarketOrderArgs>,
+        order_args: impl Into<MarketOrderInput<'a>>,
         price: Decimal,
         options: &CreateOrderOptions,
         min_order_size: Decimal,
     ) -> Result<SignedOrderRequest> {
-        if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
-            return Err(PolyfillError::validation(
-                "Market orders only support FOK and FAK order types",
-            ));
-        }
-
+        let request = order_args.into();
+        let order_args = request.validated_args()?;
         let tick_size = options
             .tick_size
             .ok_or_else(|| PolyfillError::validation("Cannot create order without tick size"))?;
         let round_config = parse_round_config(tick_size)?;
 
         validate_price(price, tick_size)?;
-        let request = order_args.into();
-        let order_args = request.args;
         validate_price_limit(order_args, price)?;
         let (maker_amount, taker_amount) = if request.unit == crate::types::MarketAmountUnit::Shares
             && order_args.side == Side::BUY
@@ -775,6 +769,30 @@ pub(crate) fn validate_price(price: Decimal, tick_size: Decimal) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+impl<'a> MarketOrderInput<'a> {
+    pub(crate) fn validated_args(self) -> Result<&'a MarketOrderArgs> {
+        let order_args = self.args;
+        if self.unit == crate::types::MarketAmountUnit::Shares && order_args.side == Side::BUY {
+            if order_args.user_usdc_balance.is_some() {
+                return Err(PolyfillError::validation(
+                    "A share buy cannot also specify user_usdc_balance",
+                ));
+            }
+            if order_args.amount <= Decimal::ZERO || order_args.amount.normalize().scale() > 2 {
+                return Err(PolyfillError::validation(
+                    "Share size must be positive with at most two decimal places",
+                ));
+            }
+        }
+        if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
+            return Err(PolyfillError::validation(
+                "Market orders only support FOK and FAK order types",
+            ));
+        }
+        Ok(order_args)
+    }
 }
 
 pub(crate) fn validate_price_limit(args: &MarketOrderArgs, price: Decimal) -> Result<()> {
@@ -1331,6 +1349,52 @@ mod tests {
             .unwrap_err();
 
         assert!(matches!(err, PolyfillError::Validation { .. }));
+    }
+
+    #[test]
+    fn market_order_builder_preserves_share_and_collateral_units() {
+        let builder = test_builder();
+        let options = CreateOrderOptions {
+            tick_size: Some(dec!(0.01)),
+            neg_risk: Some(false),
+        };
+        let args = MarketOrderArgs::new("123", dec!(5), Side::BUY, OrderType::FOK);
+        let price = dec!(0.50);
+        let borrowed = &args.in_shares();
+        for shares in [
+            builder
+                .create_market_order(137, borrowed, price, &options)
+                .unwrap(),
+            builder
+                .create_market_order(137, args.in_shares(), price, &options)
+                .unwrap(),
+        ] {
+            assert_eq!(shares.maker_amount, "2500000");
+            assert_eq!(shares.taker_amount, "5000000");
+        }
+
+        let collateral = builder
+            .create_market_order(137, &args, price, &options)
+            .unwrap();
+        assert_eq!(collateral.maker_amount, "5000000");
+        assert_eq!(collateral.taker_amount, "10000000");
+    }
+
+    #[test]
+    fn market_order_builder_validates_share_buys_before_rounding() {
+        let builder = test_builder();
+        let options = CreateOrderOptions {
+            tick_size: Some(dec!(0.01)),
+            neg_risk: Some(false),
+        };
+        let mut args = MarketOrderArgs::new("123", dec!(5.001), Side::BUY, OrderType::FAK);
+        let sign = |args: &MarketOrderArgs| {
+            builder.create_market_order(137, args.in_shares(), dec!(0.5), &options)
+        };
+        assert!(matches!(sign(&args), Err(PolyfillError::Validation { .. })));
+        args.amount = dec!(5);
+        args.user_usdc_balance = Some(dec!(1));
+        assert!(matches!(sign(&args), Err(PolyfillError::Validation { .. })));
     }
 
     #[test]

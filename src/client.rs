@@ -1150,26 +1150,7 @@ impl ClobClient {
 
     fn market_args(&self, request: MarketOrderInput<'_>) -> Result<MarketOrderArgs> {
         self.order_builder()?;
-        let order_args = request.args;
-        if request.unit == MarketAmountUnit::Shares && order_args.side == Side::BUY {
-            if order_args.user_usdc_balance.is_some() {
-                return Err(PolyfillError::validation(
-                    "A share buy cannot also specify user_usdc_balance",
-                ));
-            }
-            if order_args.amount <= Decimal::ZERO || order_args.amount.normalize().scale() > 2 {
-                return Err(PolyfillError::validation(
-                    "Share size must be positive with at most two decimal places",
-                ));
-            }
-        }
-        if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
-            return Err(PolyfillError::validation(
-                "Market orders only support FOK and FAK order types",
-            ));
-        }
-
-        let mut order_args = order_args.clone();
+        let mut order_args = request.validated_args()?.clone();
         if order_args.builder_code.is_none() {
             order_args.builder_code = self.builder_code.clone();
         }

@@ -738,11 +738,9 @@ pub(crate) enum MarketAmountUnit {
     Shares,
 }
 
-impl std::ops::Deref for MarketOrderInput<'_> {
-    type Target = MarketOrderArgs;
-
-    fn deref(&self) -> &Self::Target {
-        self.args
+impl<'a> From<&MarketOrderInput<'a>> for MarketOrderInput<'a> {
+    fn from(input: &MarketOrderInput<'a>) -> Self {
+        *input
     }
 }
 
