@@ -140,7 +140,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            for id in 1.. {
+            for id in 1..=4 {
                 let (socket, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
                     let mut stream = BufReader::new(socket);
