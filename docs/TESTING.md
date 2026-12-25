@@ -253,3 +253,9 @@ async fn test_new_feature() -> Result<()> {
 - **Use test accounts**: If testing with real credentials, use dedicated test accounts
 - **Read-only tests**: Order management tests only create orders, they don't execute them
 - **Rate limiting**: Tests include delays to respect API rate limits 
+
+## Public API compatibility
+
+Run `bash scripts/check_public_api.sh` without credentials. The same checks run daily at 10:23 UTC on the default branch. You can also start **Public API compatibility** from GitHub Actions.
+
+The checks compare Gamma outcome IDs with CLOB markets and books, sign locally with a dummy key, query price history and wait for a public WebSocket snapshot. They never submit an order. A network outage or a change in the sample of active markets can fail a run. Check the failing endpoint and run it again before changing the parser.
