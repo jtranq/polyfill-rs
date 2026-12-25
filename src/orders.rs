@@ -582,13 +582,12 @@ impl OrderBuilder {
     pub(crate) fn create_market_order_with_min_size<'a>(
         &self,
         chain_id: u64,
-        request: impl Into<crate::types::MarketOrderInput<'a>>,
+        order_args: impl Into<crate::types::MarketOrderInput<'a>>
+            + std::ops::Deref<Target = MarketOrderArgs>,
         price: Decimal,
         options: &CreateOrderOptions,
         min_order_size: Decimal,
     ) -> Result<SignedOrderRequest> {
-        let request = request.into();
-        let order_args = request.args;
         if !matches!(order_args.order_type, OrderType::FOK | OrderType::FAK) {
             return Err(PolyfillError::validation(
                 "Market orders only support FOK and FAK order types",
@@ -601,6 +600,8 @@ impl OrderBuilder {
         let round_config = parse_round_config(tick_size)?;
 
         validate_price(price, tick_size)?;
+        let request = order_args.into();
+        let order_args = request.args;
         validate_price_limit(order_args, price)?;
         let (maker_amount, taker_amount) = if request.unit == crate::types::MarketAmountUnit::Shares
             && order_args.side == Side::BUY
