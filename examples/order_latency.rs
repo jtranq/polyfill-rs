@@ -1,6 +1,9 @@
 //! Local benchmark using dummy credentials and a loopback-only mock exchange.
 //! Run both signers with `bash scripts/benchmark_orders.sh`. Append `--matrix`
 //! to measure prepared and cached orders for both exchanges with full-size IDs.
+//! `loopback` ends when the server receives the entire request. Matrix mode
+//! also measures the submission portion alone (`signed-to-wire`) and the
+//! full time from order construction through response decoding (`ack`).
 use polyfill_rs::{ApiCredentials, ClientConfig, ClobClient, Exchange, OrderArgs, Side};
 use rust_decimal_macros::dec;
 use std::{
@@ -257,8 +260,9 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
         // on a machine that takes longer than the one-second cache lifetime.
         let mut warmed = Instant::now();
         // Alternate who goes first. Write the CSV after the timed loop.
-        let mut results = Vec::with_capacity(count * 2);
         let post = case == "loopback";
+        let stages = post && !label.is_empty();
+        let mut results = Vec::with_capacity(count * if stages { 6 } else { 2 });
         for iteration in 0..count + 120 {
             if cached
                 && (iteration == 0 || warmed.elapsed() >= std::time::Duration::from_millis(500))
@@ -272,10 +276,14 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
             for offset in 0..2 {
                 let which = (iteration + offset) % 2;
                 let start = Instant::now();
+                let mut signed = start;
                 match which {
                     0 => {
                         let order_result = polyfill().await?;
                         if post {
+                            if stages {
+                                signed = Instant::now();
+                            }
                             assert!(client.post_order(order_result, None).await?.success)
                         } else {
                             black_box(order_result);
@@ -284,6 +292,9 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
                     1 => {
                         let order_result = official.sign(&signer, order().await?).await?;
                         if post {
+                            if stages {
+                                signed = Instant::now();
+                            }
                             assert!(official.post_order(order_result).await?.success)
                         } else {
                             black_box(order_result);
@@ -296,11 +307,21 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
                     let mut info = take(&trace);
                     assert_eq!(info.paths, ["post"]);
                     // Stop at the last request byte received by the server.
-                    elapsed = info.posted.unwrap().duration_since(start);
+                    let posted = info.posted.unwrap();
+                    if stages && iteration >= 120 {
+                        results.push(("ack", iteration, which, elapsed.as_nanos()));
+                        results.push((
+                            "signed-to-wire",
+                            iteration,
+                            which,
+                            posted.duration_since(signed).as_nanos(),
+                        ));
+                    }
+                    elapsed = posted.duration_since(start);
                     payloads[which] = info.orders.pop().unwrap();
                 }
                 if iteration >= 120 {
-                    results.push((iteration, which, elapsed.as_nanos()));
+                    results.push((case, iteration, which, elapsed.as_nanos()));
                 }
             }
             if post {
@@ -308,9 +329,9 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
             }
         }
         assert!(take(&trace).paths.is_empty());
-        for (iteration, which, elapsed) in results {
+        for (step, iteration, which, elapsed) in results {
             let client = if which == 0 { "polyfill" } else { "official" };
-            println!("{backend},{label}{case},{iteration},{client},{elapsed}");
+            println!("{backend},{label}{step},{iteration},{client},{elapsed}");
         }
     }
     Ok(())
