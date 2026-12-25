@@ -218,7 +218,7 @@ pub fn sign_clob_auth_message(
 
 /// Sign order message using EIP-712
 pub fn sign_order_message(
-    signer: &PrivateKeySigner,
+    signer: &impl SignerSync,
     order: SignedOrderMessage,
     chain_id: u64,
     verifying_contract: Address,
@@ -229,7 +229,7 @@ pub fn sign_order_message(
 
 /// Sign order message using a prepared EIP-712 domain.
 pub fn sign_order_message_with_domain(
-    signer: &PrivateKeySigner,
+    signer: &impl SignerSync,
     order: SignedOrderMessage,
     domain: &PreparedOrderDomain,
 ) -> Result<String> {
@@ -251,7 +251,7 @@ pub fn sign_order_message_with_domain(
 /// app-domain separator, order contents hash, order type string, and a uint16
 /// big-endian type-string length.
 pub fn sign_poly1271_order_message_with_domain(
-    signer: &PrivateKeySigner,
+    signer: &impl SignerSync,
     order: SignedOrderMessage,
     domain: &PreparedOrderDomain,
     deposit_wallet: Address,

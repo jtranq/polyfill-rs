@@ -38,6 +38,9 @@ jobs:
     - name: Run tests (excluding no-alloc hot paths)
       run: cargo test --all-features -- --skip no_alloc_
 
+    - name: Test orders with the default portable signer
+      run: cargo test --locked --lib orders::tests
+
     - name: Build examples
       run: |
         cargo build --example benchmark_with_keepalive
