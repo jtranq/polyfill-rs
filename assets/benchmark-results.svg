@@ -15,19 +15,19 @@
 
   <text class="group" x="40" y="38">Steady typed total, p50</text>
   <text class="label" x="40" y="68">polyfill-rs</text>
-  <rect class="polyfill" x="210" y="54" width="565" height="18" rx="3"/>
-  <text class="value" x="793" y="68">228.2 ms</text>
+  <rect class="polyfill" x="210" y="54" width="549" height="18" rx="3"/>
+  <text class="value" x="777" y="68">73.2 ms</text>
   <text class="label" x="40" y="96">rs-clob-client-v2</text>
   <rect class="compare" x="210" y="82" width="600" height="18" rx="3"/>
-  <text class="value" x="828" y="96">242.3 ms</text>
+  <text class="value" x="828" y="96">80.0 ms</text>
 
   <line class="rule" x1="40" y1="128" x2="940" y2="128"/>
 
   <text class="group" x="40" y="158">CPU parse only, p50</text>
   <text class="label" x="40" y="188">polyfill-rs</text>
-  <rect class="polyfill" x="210" y="174" width="231" height="18" rx="3"/>
-  <text class="value" x="459" y="188">0.5 ms</text>
+  <rect class="polyfill" x="210" y="174" width="175" height="18" rx="3"/>
+  <text class="value" x="403" y="188">0.7 ms</text>
   <text class="label" x="40" y="216">rs-clob-client-v2</text>
   <rect class="compare" x="210" y="202" width="600" height="18" rx="3"/>
-  <text class="value" x="828" y="216">1.3 ms</text>
+  <text class="value" x="828" y="216">2.4 ms</text>
 </svg>
