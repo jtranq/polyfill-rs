@@ -137,33 +137,6 @@ Call `client.post_orders(vec![(bid, bid_options), (ask, ask_options)]).await?` w
 
 ## Performance Comparison
 
-**Limit order latency on a local server**
-
-With the opt-in `direct-orders` connection, median time to deliver an already signed order was **40.9% lower** than with [Polymarket’s official Rust SDK](https://github.com/Polymarket/rs-clob-client-v2) `0.10.0`. From order construction through decoding the reply, p99 latency was **23.3% lower**.
-
-![Local latency reductions versus the official Rust SDK at p50 and p99](assets/order-latency.svg)
-
-Both clients sent one limit buy at a time over warm HTTP connections on an Apple M5. We used `ClobClient::open_order_connection` for `polyfill-rs` and the SDK’s default connection pool. The local server excludes internet and exchange latency from these measurements.
-
-<details>
-<summary>Timings and reproduction</summary>
-
-The December 25, 2026 run used bids for five shares at `0.50`. The clients used the same signing backend and took turns going first. We tested portable and native signing on both V2 and V3. For each combination, we compared the SDK’s warmed order builder with both a prepared order path and a metadata cache hit in `polyfill-rs`.
-
-The [timings in microseconds](assets/order-latency.csv) pool six rounds of 4,000 builds and 1,200 submissions per client in each of the eight configurations. Each bar shows the median of the eight percentage reductions at that percentile. The last three rows measure overlapping parts of the same submissions.
-
-Run both commands with Python 3 and a C toolchain. The benchmark uses dummy credentials and sends no live orders.
-
-```sh
-for run in 1 2
-do
-    bash scripts/benchmark_orders.sh --direct
-done > orders.csv
-python3 scripts/summarize_order_latency.py < orders.csv > timings.csv
-```
-
-</details>
-
 **Real-World API Performance (with network I/O)**
 
 Real-world Polymarket API latency broken down by request phase:
@@ -178,7 +151,11 @@ Real-world Polymarket API latency broken down by request phase:
 | **Steady Typed Total** | p50 / p95 / p99 | **228.2 / 509.9 / 611.2 ms** | 242.3 / 514.2 / 641.3 ms | - | - |
 | **Network-Only Byte Fetch*** | p50 / p95 / p99 | 200.0 / **327.3 / 518.6 ms** | **123.3** / 456.9 / 867.2 ms | - | - |
 | **CPU Parse Only** | p50 / p95 / p99 | **0.5 / 1.1 / 1.3 ms** | 1.3 / 1.6 / 1.7 ms | - | - |
+| **Build and sign (local)** | p50 / p95 / p99 | **63.5 / 80.0 / 111.9 µs** | 65.2 / 82.3 / 114.6 µs | - | - |
+| **Signed order to server (local)** | p50 / p95 / p99 | **36.4 / 64.4 / 106.3 µs** | 61.4 / 106.5 / 171.5 µs | - | - |
+| **Build to acknowledgement (local)** | p50 / p95 / p99 | **134.8 / 218.0 / 305.8 µs** | 174.9 / 273.5 / 390.8 µs | - | - |
 
+Local order timings pool six rounds across V2 and V3, both signers and both order paths on an Apple M5. Run `bash scripts/benchmark_orders.sh --direct` twice to compare the dedicated polyfill-rs connection with the default pool in the official Rust SDK `0.10.0` over loopback HTTP.
 
 **Performance vs polymarket-rs-client:**
 - **21.4% faster** 
