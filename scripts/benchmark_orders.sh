@@ -20,8 +20,12 @@ for line in sys.stdin:
         shutil.copy(msg["executable"], sys.argv[1])
 ' "$work/$1"
 }
-build_example portable official-client-benchmark
-build_example native official-client-benchmark,native-signing
+features=official-client-benchmark
+if [[ ${1:-} == --direct ]]; then
+    features+=,direct-orders
+fi
+build_example portable "$features"
+build_example native "$features,native-signing"
 for run in portable native native portable portable native
 do
     "$work/$run" "$@" >> "$samples"

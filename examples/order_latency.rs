@@ -4,6 +4,8 @@
 //! `loopback` ends when the server receives the entire request. Matrix mode
 //! also measures the submission portion alone (`signed-to-wire`) and the
 //! full time from order construction through response decoding (`ack`).
+//! Use `--direct` instead of `--matrix` to run those same cases over the
+//! dedicated polyfill connection. The SDK always uses its own pooled client.
 use polyfill_rs::{ApiCredentials, ClientConfig, ClobClient, Exchange, OrderArgs, Side};
 use rust_decimal_macros::dec;
 use std::{
@@ -184,25 +186,40 @@ use std::hint::black_box;
 async fn main() -> Res<()> {
     let mut args = std::env::args().skip(1);
     match (args.next().as_deref(), args.next()) {
-        (None, None) => run(Exchange::V2, false, "123", "").await,
-        (Some("--matrix"), None) => {
+        (None, None) => run(Exchange::V2, false, "123", "", false).await,
+        (Some(mode @ ("--matrix" | "--direct")), None) => {
+            let direct = mode == "--direct";
+            if direct && !cfg!(feature = "direct-orders") {
+                return Err("--direct requires the direct-orders feature".into());
+            }
             for (exchange, cached, label) in [
                 (Exchange::V2, false, "v2-prepared-"),
                 (Exchange::V2, true, "v2-cached-"),
                 (Exchange::V3, false, "v3-prepared-"),
                 (Exchange::V3, true, "v3-cached-"),
             ] {
-                run(exchange, cached, FULL_ID, label).await?;
+                run(exchange, cached, FULL_ID, label, direct).await?;
             }
             Ok(())
         },
-        _ => Err("usage: order_latency [--matrix]".into()),
+        _ => Err("usage: order_latency [--matrix | --direct]".into()),
     }
 }
 
-async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()> {
+async fn run(exchange: Exchange, cached: bool, id: &str, label: &str, direct: bool) -> Res<()> {
     let (client, official, signer, trace) = fixture().await;
     let client = client.for_exchange(exchange);
+    #[cfg(feature = "direct-orders")]
+    let mut connection = if direct {
+        Some(
+            client
+                .open_order_connection(std::time::Duration::from_secs(5))
+                .await?,
+        )
+    } else {
+        None
+    };
+    let transport = if direct { "direct-" } else { "" };
     let token = U256::from_str(id)?;
     let price = dec!(0.5);
     let size = dec!(5);
@@ -284,7 +301,14 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
                             if stages {
                                 signed = Instant::now();
                             }
-                            assert!(client.post_order(order_result, None).await?.success)
+                            #[cfg(feature = "direct-orders")]
+                            let result = match &mut connection {
+                                Some(socket) => socket.post_order(order_result, None).await?,
+                                None => client.post_order(order_result, None).await?,
+                            };
+                            #[cfg(not(feature = "direct-orders"))]
+                            let result = client.post_order(order_result, None).await?;
+                            assert!(result.success);
                         } else {
                             black_box(order_result);
                         }
@@ -331,7 +355,7 @@ async fn run(exchange: Exchange, cached: bool, id: &str, label: &str) -> Res<()>
         assert!(take(&trace).paths.is_empty());
         for (step, iteration, which, elapsed) in results {
             let client = if which == 0 { "polyfill" } else { "official" };
-            println!("{backend},{label}{step},{iteration},{client},{elapsed}");
+            println!("{backend},{transport}{label}{step},{iteration},{client},{elapsed}");
         }
     }
     Ok(())
