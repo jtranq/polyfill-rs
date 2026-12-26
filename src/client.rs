@@ -4,6 +4,10 @@
 //! Polymarket, optimized for high-frequency trading environments.
 
 pub mod access;
+#[cfg(feature = "direct-orders")]
+mod direct;
+#[cfg(feature = "direct-orders")]
+pub use direct::OrderConnection;
 pub mod gamma;
 mod local_book;
 use crate::types::{MarketAmountUnit, MarketOrderInput};
@@ -1297,12 +1301,12 @@ impl ClobClient {
         Ok(PostOrder::new(order, api_creds.api_key.clone(), options))
     }
 
-    async fn submit_signed_orders<T: DeserializeOwned>(
+    fn signed_order_request(
         &self,
         endpoint: OrderEndpoint,
         body: &impl Serialize,
         count: usize,
-    ) -> Result<T> {
+    ) -> Result<RequestBuilder> {
         let signer = self
             .signer
             .as_ref()
@@ -1315,16 +1319,20 @@ impl ClobClient {
         let mut bytes = Vec::with_capacity(1024 * count);
         serde_json::to_writer(&mut bytes, body)
             .map_err(|e| PolyfillError::parse(format!("Failed to serialize body: {e}"), None))?;
-        let response = api_creds
-            .order_request(
-                &self.http_client,
-                &self.base_url,
-                signer.address(),
-                endpoint,
-                bytes,
-            )?
-            .send()
-            .await?;
+        api_creds.order_request(
+            &self.http_client,
+            &self.base_url,
+            signer.address(),
+            endpoint,
+            bytes,
+        )
+    }
+
+    async fn submit_signed_orders<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
+        Self::decode_order_response(request.send().await?).await
+    }
+
+    async fn decode_order_response<T: DeserializeOwned>(response: Response) -> Result<T> {
         Self::ensure_success(response)
             .await?
             .json()
@@ -1345,10 +1353,19 @@ impl ClobClient {
         order: SignedOrderRequest,
         options: Option<&PostOrderOptions>,
     ) -> Result<PostOrderResponse> {
+        self.post_order_via(order, options, Self::submit_signed_orders)
+            .await
+    }
+
+    async fn post_order_via<F: std::future::Future<Output = Result<PostOrderResponse>>>(
+        &self,
+        order: SignedOrderRequest,
+        options: Option<&PostOrderOptions>,
+        send: impl FnOnce(RequestBuilder) -> F,
+    ) -> Result<PostOrderResponse> {
         let body = self.order_payload(order, options.copied().unwrap_or_default())?;
-        let mut result = self
-            .submit_signed_orders::<PostOrderResponse>(OrderEndpoint::Single, &body, 1)
-            .await;
+        let request = self.signed_order_request(OrderEndpoint::Single, &body, 1)?;
+        let mut result = send(request).await;
         if let Ok(response) = &mut result {
             if response.trading_restriction().is_some() {
                 response.success = false;
@@ -1378,6 +1395,15 @@ impl ClobClient {
         &self,
         orders: Vec<(SignedOrderRequest, PostOrderOptions)>,
     ) -> Result<Vec<PostOrderResponse>> {
+        self.post_orders_via(orders, Self::submit_signed_orders)
+            .await
+    }
+
+    async fn post_orders_via<F: std::future::Future<Output = Result<Vec<PostOrderResponse>>>>(
+        &self,
+        orders: Vec<(SignedOrderRequest, PostOrderOptions)>,
+        send: impl FnOnce(RequestBuilder) -> F,
+    ) -> Result<Vec<PostOrderResponse>> {
         if !(1..=15).contains(&orders.len()) {
             return Err(PolyfillError::validation(
                 "A batch must contain 1 to 15 orders",
@@ -1387,10 +1413,8 @@ impl ClobClient {
             .into_iter()
             .map(|(order, options)| self.order_payload(order, options))
             .collect::<Result<Vec<_>>>()?;
-        let mut responses = match self
-            .submit_signed_orders::<Vec<PostOrderResponse>>(OrderEndpoint::Batch, &body, body.len())
-            .await
-        {
+        let request = self.signed_order_request(OrderEndpoint::Batch, &body, body.len())?;
+        let mut responses = match send(request).await {
             Ok(responses) => responses,
             Err(
                 err @ PolyfillError::Api {
@@ -2550,6 +2574,8 @@ pub type PolyfillClient = ClobClient;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "direct-orders")]
+    mod direct;
     mod exchange;
     mod external;
     mod local_book;
