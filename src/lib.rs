@@ -157,6 +157,8 @@ pub use crate::types::{
 
 // Re-export client
 pub use crate::client::history::{HistoryPage, MakerOrder, Trade};
+#[cfg(feature = "direct-orders")]
+pub use crate::client::OrderConnection;
 pub use crate::client::{ClobClient, PolyfillClient};
 
 // Re-export compatibility types (for easy migration from polymarket-rs-client)

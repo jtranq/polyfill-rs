@@ -62,6 +62,13 @@ rand = "0.8"
 parking_lot = "0.12"
 lru = "0.16.4"
 
+# Optional single-connection order transport
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "tls12", "rustls-platform-verifier"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
+tower-service = { version = "0.3", optional = true }
+
 # Optional WebSocket support for streaming
 tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls"] }
 
@@ -78,6 +85,7 @@ env_logger = "0.10"
 
 [features]
 default = ["stream"]
+direct-orders = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:rustls", "dep:tower-service"]
 stream = ["tokio-tungstenite"]
 native-signing = ["alloy-signer-local/secp256k1"]
 side-by-side-benchmark = []
