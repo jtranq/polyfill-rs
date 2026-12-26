@@ -23,7 +23,6 @@ pub async fn prewarm_connections(client: &Client, base_url: &str) -> Result<(), 
 }
 
 /// Create an optimized HTTP client for low-latency trading
-/// Benchmarked configuration: 309.3ms vs 349ms baseline (11.4% faster)
 pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
     ClientBuilder::new()
         // Avoid reading OS proxy settings (can be slow and/or unavailable in some sandboxed envs)
@@ -33,9 +32,9 @@ pub fn create_optimized_client() -> Result<Client, reqwest::Error> {
         .pool_idle_timeout(Duration::from_secs(90)) // Longer reuse window
         // TCP optimizations
         .tcp_nodelay(true) // Disable Nagle's algorithm for lower latency
-        // HTTP/2 optimizations - empirically tuned
-        .http2_adaptive_window(true) // Dynamically adjust flow control
-        .http2_initial_stream_window_size(512 * 1024) // 512KB - benchmarked optimal
+        // Adaptive flow control overrides both windows and stalls large first responses.
+        .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         // Compression - all algorithms enabled by default in reqwest
         .gzip(true) // Ensure gzip is enabled
         // User agent for identification
