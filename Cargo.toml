@@ -67,7 +67,8 @@ hyper = { version = "1", features = ["client", "http1"], optional = true }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
 hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "tls12", "rustls-platform-verifier"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"], optional = true }
-tower-service = { version = "0.3", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
+tower-http = { version = "0.6", features = ["decompression-gzip"], optional = true }
 
 # Optional WebSocket support for streaming
 tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls"] }
@@ -76,6 +77,7 @@ tokio-tungstenite = { version = "0.21", optional = true, features = ["native-tls
 polymarket_client_sdk_v2 = { version = "=0.10.0", features = ["clob"], optional = true }
 
 [dev-dependencies]
+flate2 = "1.1"
 async-trait = "0.1"
 criterion = { version = "0.5", features = ["html_reports"] }
 tokio-test = "0.4"
@@ -85,7 +87,7 @@ env_logger = "0.10"
 
 [features]
 default = ["stream"]
-direct-orders = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:rustls", "dep:tower-service"]
+direct-orders = ["dep:hyper", "dep:hyper-util", "dep:hyper-rustls", "dep:rustls", "dep:tower", "dep:tower-http"]
 stream = ["tokio-tungstenite"]
 native-signing = ["alloy-signer-local/secp256k1"]
 side-by-side-benchmark = []

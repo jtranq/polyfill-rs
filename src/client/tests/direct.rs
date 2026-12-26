@@ -228,3 +228,114 @@ async fn direct_orders_require_https_except_on_loopback() {
         ));
     }
 }
+
+#[tokio::test]
+async fn public_reads_preserve_queries_and_share_the_socket_with_submissions() {
+    use std::io::Write;
+    let (client, listener) = fixture().await;
+    let mut conn = client.open_order_connection(TIMEOUT).await.unwrap();
+    let (socket, _) = listener.accept().await.unwrap();
+    drop(listener);
+    let server = tokio::spawn(async move {
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        for (target, body) in [
+            (
+                "/simplified-markets?next_cursor=A%2F%2B%3D+%26",
+                r#"{"count":0,"limit":1000,"next_cursor":"END","data":[]}"#.to_owned(),
+            ),
+            ("/book?token_id=123", market_order_book().to_string()),
+        ] {
+            line.clear();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, format!("GET {target} HTTP/1.1\r\n"));
+            let mut gzip = false;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let header = line.to_ascii_lowercase();
+                gzip |= header.trim() == "accept-encoding: gzip";
+                assert!(!header.starts_with("poly_"));
+            }
+            assert!(gzip);
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(body.as_bytes()).unwrap();
+            let encoded = encoder.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                encoded.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&encoded).await.unwrap();
+        }
+        read_order(&mut socket, "/order").await;
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{OK}",
+            OK.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    });
+    let page = conn.get_simplified_markets(Some("A/+= &")).await.unwrap();
+    assert_eq!(page.next_cursor.as_deref(), Some("END"));
+    assert_eq!(conn.get_order_book("123").await.unwrap().asset_id, "123");
+    let (order, options) = batch_entry();
+    assert!(
+        conn.post_order(order, Some(&options))
+            .await
+            .unwrap()
+            .success
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn direct_books_invalidate_prepared_orders_and_http_errors_retire_the_socket() {
+    let mut server = Server::new_async().await;
+    let client = create_test_client_with_l2_auth(&server.url());
+    let tick = server
+        .mock("GET", "/tick-size?token_id=123")
+        .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+        .create_async()
+        .await;
+    let risk = server
+        .mock("GET", "/neg-risk?token_id=123")
+        .with_body(r#"{"neg_risk":false}"#)
+        .create_async()
+        .await;
+    let book = server
+        .mock("GET", "/book?token_id=123")
+        .with_body(market_order_book().to_string())
+        .create_async()
+        .await;
+    let page = server
+        .mock("GET", "/simplified-markets?next_cursor=MA%3D%3D")
+        .with_status(503)
+        .with_header("Retry-After", "30")
+        .expect(1)
+        .create_async()
+        .await;
+    let path = client
+        .prepare_order_path("123", None, None, None)
+        .await
+        .unwrap();
+    let sign = || path.create_limit_order(Side::BUY, Decimal::new(5, 1), Decimal::TEN, None);
+    assert!(sign().is_ok());
+    let mut conn = client.open_order_connection(TIMEOUT).await.unwrap();
+    assert!(conn.get_order_book("123").await.unwrap().neg_risk);
+    assert!(sign().is_err());
+    let mut conn = client.open_order_connection(TIMEOUT).await.unwrap();
+    let error = conn.get_simplified_markets(None).await.unwrap_err();
+    assert!(
+        matches!(error, PolyfillError::Api { status: 503, .. }),
+        "{error:?}"
+    );
+    assert_eq!(error.retry_delay(), Some(Duration::from_secs(30)));
+    assert!(conn.is_closed());
+    for mock in [tick, risk, book, page] {
+        mock.assert_async().await;
+    }
+}
