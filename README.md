@@ -137,6 +137,33 @@ Call `client.post_orders(vec![(bid, bid_options), (ask, ask_options)]).await?` w
 
 ## Performance Comparison
 
+**Limit order latency on a local server**
+
+With the opt-in `direct-orders` connection, median time to deliver an already signed order was **40.9% lower** than with [Polymarket’s official Rust SDK](https://github.com/Polymarket/rs-clob-client-v2) `0.10.0`. From order construction through decoding the reply, p99 latency was **23.3% lower**.
+
+![Local latency reductions versus the official Rust SDK at p50 and p99](assets/order-latency.svg)
+
+Both clients sent one limit buy at a time over warm HTTP connections on an Apple M5. We used `ClobClient::open_order_connection` for `polyfill-rs` and the SDK’s default connection pool. The local server excludes internet and exchange latency from these measurements.
+
+<details>
+<summary>Timings and reproduction</summary>
+
+The December 25, 2026 run used bids for five shares at `0.50`. The clients used the same signing backend and took turns going first. We tested portable and native signing on both V2 and V3. For each combination, we compared the SDK’s warmed order builder with both a prepared order path and a metadata cache hit in `polyfill-rs`.
+
+The [timings in microseconds](assets/order-latency.csv) pool six rounds of 4,000 builds and 1,200 submissions per client in each of the eight configurations. Each bar shows the median of the eight percentage reductions at that percentile. The last three rows measure overlapping parts of the same submissions.
+
+Run both commands with Python 3 and a C toolchain. The benchmark uses dummy credentials and sends no live orders.
+
+```sh
+for run in 1 2
+do
+    bash scripts/benchmark_orders.sh --direct
+done > orders.csv
+python3 scripts/summarize_order_latency.py < orders.csv > timings.csv
+```
+
+</details>
+
 **Real-World API Performance (with network I/O)**
 
 Real-world Polymarket API latency broken down by request phase:
