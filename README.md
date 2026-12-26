@@ -145,24 +145,29 @@ Real-world Polymarket API latency broken down by request phase:
 
 | Operation | Metric | polyfill-rs | rs-clob-client-v2 | polymarket-rs-client | Official Python Client |
 |-----------|--------|-------------|-------------------|----------------------|------------------------|
-| **Fetch Markets** | mean ± sd | **321.6 ms ± 92.9 ms** | - | 409.3 ms ± 137.6 ms | 1.366 s ± 0.048 s |
-| **Cold Start** | single run | 759.3 ms | **568.0 ms** | - | - |
-| **Warm Connection** | single run | **153.0 ms** | 191.9 ms | - | - |
-| **Steady Typed Total** | p50 / p95 / p99 | **228.2 / 509.9 / 611.2 ms** | 242.3 / 514.2 / 641.3 ms | - | - |
-| **Network-Only Byte Fetch*** | p50 / p95 / p99 | 200.0 / **327.3 / 518.6 ms** | **123.3** / 456.9 / 867.2 ms | - | - |
-| **CPU Parse Only** | p50 / p95 / p99 | **0.5 / 1.1 / 1.3 ms** | 1.3 / 1.6 / 1.7 ms | - | - |
-| **Build and sign (local)** | p50 / p95 / p99 | **63.5 / 80.0 / 111.9 µs** | 65.2 / 82.3 / 114.6 µs | - | - |
-| **Signed order to server (local)** | p50 / p95 / p99 | **36.4 / 64.4 / 106.3 µs** | 61.4 / 106.5 / 171.5 µs | - | - |
-| **Build to acknowledgement (local)** | p50 / p95 / p99 | **134.8 / 218.0 / 305.8 µs** | 174.9 / 273.5 / 390.8 µs | - | - |
+| **Fetch Markets (legacy)** | mean ± sd | **321.6 ms ± 92.9 ms** | - | 409.3 ms ± 137.6 ms | 1.366 s ± 0.048 s |
+| **Cold Start** | single run | 774.2 ms | **376.8 ms** | - | - |
+| **Warm Connection** | single run | 75.6 ms | **62.9 ms** | - | - |
+| **Steady Typed Total** | p50 / p95 / p99 | **73.2 / 146.2 / 194.8 ms** | 80.0 / 175.9 / 409.5 ms | - | - |
+| **Network-Only Byte Fetch** | p50 / p95 / p99 | 80.9 / 168.3 / 176.6 ms | **75.2 / 145.6 / 169.7 ms** | - | - |
+| **CPU Parse Only** | p50 / p95 / p99 | **0.7 / 0.7 / 0.8 ms** | 2.4 / 2.9 / 3.3 ms | - | - |
 
-Local order timings pool six rounds across V2 and V3, both signers and both order paths on an Apple M5. Run `bash scripts/benchmark_orders.sh --direct` twice to compare the dedicated polyfill-rs connection with the default pool in the official Rust SDK `0.10.0` over loopback HTTP.
 
 **Performance vs polymarket-rs-client:**
 - **21.4% faster** 
 - **32.5% more consistent** 
 - **4.2x faster** than Official Python Client
 
-**Benchmark Methodology:** The `rs-clob-client-v2` comparison separates cold start, warm connection, steady-state typed requests, network-only byte fetches, and CPU-only parsing. The latest local live-network run was on June 22, 2026 against `https://clob.polymarket.com/simplified-markets?next_cursor=MA==`. Steady-state rows use 40 paired iterations with alternating order and 100ms delay after 5 warmups; parse rows use 300 iterations from a cached 480KB payload. The network-only row is a selected raw HTTP diagnostic, not a typed SDK method result: it compares polyfill's actual HTTP client with a reqwest client using the `rs-clob-client-v2` default headers and no typed deserialization. The benchmark now prints a full network-only transport matrix covering default reqwest, `rs-clob-client-v2` headers, polyfill's actual client, and polyfill-tuned header variants. The CPU parse row compares polyfill's SIMD-backed typed parser against the `rs-clob-client-v2` request-helper parse path; direct serde parsing of the SDK response type measured 0.5 / 0.6 / 0.6 ms. Run it with `cargo run --release --example official_client_side_by_side_benchmark --features official-client-benchmark`. See `examples/side_by_side_benchmark.rs` in commit `a63a170`: https://github.com/floor-licker/polyfill-rs/blob/a63a170/examples/side_by_side_benchmark.rs for the original legacy benchmark implementation.
+**Benchmark methodology**
+
+We ran the comparison against `rs-clob-client-v2` version `0.10.0` on an Apple M5 on December 25, 2026. Both clients requested `https://clob.polymarket.com/simplified-markets?next_cursor=MA==` and returned 1,000 markets. After five warmups per client we alternated which client went first for 40 pairs of typed requests with a 100 ms delay between requests. With 40 samples, p99 is the slowest request.
+
+The network-only row compares the polyfill-rs HTTP client with `reqwest` using the SDK’s default headers. Both fetched the response body 40 times without parsing it. The CPU row compares the polyfill-rs parser with the SDK’s two-step JSON decoding over 300 parses of the same 495,662-byte response. Deserializing directly into the SDK type took 1.1 / 1.2 / 1.3 ms at p50 / p95 / p99. The [legacy Fetch Markets comparison](https://github.com/floor-licker/polyfill-rs/blob/a63a170/examples/side_by_side_benchmark.rs) used different clients.
+
+```sh
+POLYMARKET_BENCH_ITERATIONS=40 POLYMARKET_BENCH_WARMUPS=5 POLYMARKET_BENCH_PARSE_ITERATIONS=300 \
+  cargo run --release --locked --example official_client_side_by_side_benchmark --features official-client-benchmark
+```
 
 **Computational Performance (pure CPU, no I/O)**
 
