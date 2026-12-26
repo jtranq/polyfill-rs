@@ -11,13 +11,13 @@ use alloy_signer_local::PrivateKeySigner;
 use alloy_sol_types::{eip712_domain, sol, Eip712Domain, SolStruct};
 use base64::engine::Engine;
 use hmac::{Hmac, Mac};
-use reqwest::header::HeaderValue;
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::Serialize;
 use sha2::Sha256;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Header constants
@@ -36,17 +36,35 @@ pub trait HmacApiCredentials {
     fn decoded_secret_bytes(&self) -> Result<Cow<'_, [u8]>>;
 }
 
+pub(crate) enum OrderEndpoint {
+    Single,
+    Batch,
+}
+
+// Created without a body or signature. These vary even when the URL,
+// credentials and signer are the same.
+#[derive(Debug)]
+struct OrderTemplate {
+    origin: String,
+    address: Address,
+    url: reqwest::Url,
+    headers: reqwest::header::HeaderMap,
+}
+
 #[derive(Debug, Clone)]
 pub struct PreparedApiCredentials {
     credentials: ApiCredentials,
     decoded_secret: Arc<[u8]>,
+    order_mac: Hmac<Sha256>,
     key_header: HeaderValue,
     pass_header: HeaderValue,
+    single: OnceLock<Arc<OrderTemplate>>,
+    batch: OnceLock<Arc<OrderTemplate>>,
 }
 
 impl PreparedApiCredentials {
     pub fn try_new(credentials: ApiCredentials) -> Result<Self> {
-        let decoded_secret = base64::engine::general_purpose::URL_SAFE
+        let decoded_secret: Arc<[u8]> = base64::engine::general_purpose::URL_SAFE
             .decode(&credentials.secret)
             .map(Into::into)
             .map_err(|e| PolyfillError::crypto(format!("Failed to decode base64 secret: {e}")))?;
@@ -59,8 +77,12 @@ impl PreparedApiCredentials {
         };
 
         Ok(Self {
+            order_mac: Hmac::<Sha256>::new_from_slice(&decoded_secret)
+                .map_err(|e| PolyfillError::crypto(format!("Invalid HMAC key: {e}")))?,
             key_header: sensitive(&credentials.api_key)?,
             pass_header: sensitive(&credentials.passphrase)?,
+            single: OnceLock::new(),
+            batch: OnceLock::new(),
             credentials,
             decoded_secret,
         })
@@ -70,21 +92,54 @@ impl PreparedApiCredentials {
     // are shared by clones and replaced together when credentials rotate.
     pub(crate) fn order_request(
         &self,
-        request: reqwest::RequestBuilder,
+        client: &reqwest::Client,
+        origin: &str,
         address: Address,
-        path: &str,
+        endpoint: OrderEndpoint,
         body: Vec<u8>,
     ) -> Result<reqwest::RequestBuilder> {
-        let timestamp = get_current_unix_time_secs();
-        let signature =
-            build_hmac_signature_bytes(&self.decoded_secret, timestamp, "POST", path, Some(&body))?;
-        Ok(request
-            .header(POLY_ADDR_HEADER, encode_prefixed(address.as_slice()))
-            .header(POLY_SIG_HEADER, signature)
-            .header(POLY_TS_HEADER, timestamp)
-            .header(POLY_API_KEY_HEADER, self.key_header.clone())
-            .header(POLY_PASS_HEADER, self.pass_header.clone())
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+        let (cache, path) = match endpoint {
+            OrderEndpoint::Single => (&self.single, "/order"),
+            OrderEndpoint::Batch => (&self.batch, "/orders"),
+        };
+        // base_url and http_client are public and can change on a clone.
+        // Only reuse the static request for the same destination and signer.
+        let request = if let Some(template) = cache
+            .get()
+            .filter(|t| t.origin == origin && t.address == address)
+        {
+            let mut request = reqwest::Request::new(reqwest::Method::POST, template.url.clone());
+            *request.headers_mut() = template.headers.clone();
+            request
+        } else {
+            let request = client
+                .post(format!("{origin}{path}"))
+                .header(POLY_ADDR_HEADER, encode_prefixed(address.as_slice()))
+                .header(POLY_API_KEY_HEADER, self.key_header.clone())
+                .header(POLY_PASS_HEADER, self.pass_header.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .build()?;
+            if cache.get().is_none() {
+                let _ = cache.set(Arc::new(OrderTemplate {
+                    origin: origin.to_owned(),
+                    address,
+                    url: request.url().clone(),
+                    headers: request.headers().clone(),
+                }));
+            }
+            request
+        };
+        let timestamp = get_current_unix_time_secs().to_string();
+        let signature = hmac_signature(
+            self.order_mac.clone(),
+            &timestamp,
+            "POST",
+            path,
+            Some(&body),
+        );
+        Ok(reqwest::RequestBuilder::from_parts(client.clone(), request)
+            .header(HeaderName::from_static(POLY_SIG_HEADER), signature)
+            .header(HeaderName::from_static(POLY_TS_HEADER), timestamp)
             .body(body))
     }
 
@@ -262,6 +317,7 @@ pub struct SignedOrderMessage {
 #[derive(Clone)]
 pub struct PreparedOrderDomain {
     domain: Eip712Domain,
+    separator: OnceLock<B256>,
 }
 
 impl PreparedOrderDomain {
@@ -281,7 +337,35 @@ impl PreparedOrderDomain {
             verifying_contract: verifying_contract,
         );
 
-        Self { domain }
+        Self {
+            separator: OnceLock::new(),
+            domain,
+        }
+    }
+
+    fn separator(&self) -> B256 {
+        *self.separator.get_or_init(|| self.domain.separator())
+    }
+
+    pub(crate) fn contract(&self) -> Address {
+        self.domain
+            .verifying_contract
+            .expect("order domains always set the exchange")
+    }
+
+    // Only the domain and the Solidity type are fixed. Encode every order with
+    // Alloy, including the fresh salt, timestamp and all optional fields.
+    fn order_digest(&self, order: &Order) -> B256 {
+        static TYPE_HASH: OnceLock<B256> = OnceLock::new();
+        let mut contents = alloy_primitives::Keccak256::new();
+        contents.update(TYPE_HASH.get_or_init(|| order.eip712_type_hash()));
+        contents.update(order.eip712_encode_data());
+
+        let mut digest = alloy_primitives::Keccak256::new();
+        digest.update([0x19, 0x01]);
+        digest.update(self.separator());
+        digest.update(contents.finalize());
+        digest.finalize()
     }
 }
 
@@ -365,6 +449,19 @@ pub fn sign_order_message_with_domain(
     Ok(encode_prefixed(signature.as_bytes()))
 }
 
+// Keep the public SignerSync API on sign_typed_data_sync for custom signers.
+pub(crate) fn sign_local_order(
+    signer: &impl SignerSync,
+    order: SignedOrderMessage,
+    domain: &PreparedOrderDomain,
+) -> Result<String> {
+    let digest = domain.order_digest(&order_sol(order));
+    let signature = signer
+        .sign_hash_sync(&digest)
+        .map_err(|e| PolyfillError::crypto(format!("Order signature failed: {e}")))?;
+    Ok(encode_prefixed(signature.as_bytes()))
+}
+
 /// Sign a POLY_1271 deposit-wallet order using the ERC-7739 wrapper expected by
 /// Polymarket's deposit wallet verifier.
 ///
@@ -436,7 +533,7 @@ fn wrap_deposit_signature(
     envelope: &TypedDataSign,
     domain: &PreparedOrderDomain,
 ) -> Result<String> {
-    let app_domain_separator = domain.domain.hash_struct();
+    let app_domain_separator = domain.separator();
     let contents_hash = envelope.contents.eip712_hash_struct();
     let type_bytes = ORDER_TYPE_STRING.as_bytes();
     let type_len: u16 = type_bytes
@@ -508,10 +605,24 @@ pub fn build_hmac_signature_bytes(
     request_path: &str,
     body_bytes: Option<&[u8]>,
 ) -> Result<String> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(decoded_secret)
+    let mac = Hmac::<Sha256>::new_from_slice(decoded_secret)
         .map_err(|e| PolyfillError::crypto(format!("Invalid HMAC key: {}", e)))?;
+    Ok(hmac_signature(
+        mac,
+        &timestamp.to_string(),
+        method,
+        request_path,
+        body_bytes,
+    ))
+}
 
-    let timestamp = timestamp.to_string();
+fn hmac_signature(
+    mut mac: Hmac<Sha256>,
+    timestamp: &str,
+    method: &str,
+    request_path: &str,
+    body_bytes: Option<&[u8]>,
+) -> String {
     mac.update(timestamp.as_bytes());
     let method_upper;
     let method_bytes = if method.bytes().all(|b| !b.is_ascii_lowercase()) {
@@ -528,7 +639,7 @@ pub fn build_hmac_signature_bytes(
 
     let result = mac.finalize();
 
-    Ok(base64::engine::general_purpose::URL_SAFE.encode(result.into_bytes()))
+    base64::engine::general_purpose::URL_SAFE.encode(result.into_bytes())
 }
 
 fn decode_secret_bytes(secret: &str) -> Result<Vec<u8>> {
@@ -632,6 +743,55 @@ mod tests {
     use std::str::FromStr;
 
     #[test]
+    fn cached_order_digests_match_alloy_for_each_exchange_and_chain() {
+        use crate::orders::Exchange;
+        let v3 = alloy_primitives::address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa");
+        for (exchange, chain, risk, contract) in [
+            (
+                Exchange::V2,
+                137,
+                Some(false),
+                alloy_primitives::address!("0xE111180000d2663C0091e4f400237545B87B996B"),
+            ),
+            (
+                Exchange::V2,
+                137,
+                Some(true),
+                alloy_primitives::address!("0xe2222d279d744050d28e00520010520000310F59"),
+            ),
+            (Exchange::V3, 137, None, v3),
+            (Exchange::V3, 80002, None, v3),
+        ] {
+            let domain = exchange.domain(chain, risk).unwrap();
+            let reference = eip712_domain!(
+                name: "Polymarket CTF Exchange",
+                version: if exchange == Exchange::V2 { "2" } else { "3" },
+                chain_id: chain,
+                verifying_contract: contract,
+            );
+            for n in 0..16u8 {
+                let message = order_sol(SignedOrderMessage {
+                    salt: U256::from(n),
+                    maker: Address::repeat_byte(n),
+                    signer: Address::repeat_byte(17 + n),
+                    token_id: U256::MAX - U256::from(n),
+                    maker_amount: U256::from(123_456 + u64::from(n)),
+                    taker_amount: U256::from(654_321 - u64::from(n)),
+                    side: n % 2,
+                    signature_type: n % 3,
+                    timestamp: U256::from(1_700_000_000_000u64 + u64::from(n)),
+                    metadata: B256::repeat_byte(80 + n),
+                    builder: B256::repeat_byte(120 + n),
+                });
+                assert_eq!(
+                    domain.order_digest(&message),
+                    message.eip712_signing_hash(&reference)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_unix_timestamp() {
         let timestamp = get_current_unix_time_secs();
         assert!(timestamp > 1_600_000_000); // Should be after 2020
@@ -646,18 +806,34 @@ mod tests {
         })
         .unwrap();
         let http = reqwest::Client::new();
-        for path in ["/order", "/orders"] {
-            let body = br#"{"owner":"id", "salt":12}"#.to_vec();
+        let origin = "http://localhost";
+        for (endpoint, path, host, address, salt) in [
+            (OrderEndpoint::Single, "/order", origin, Address::ZERO, 12),
+            (OrderEndpoint::Batch, "/orders", origin, Address::ZERO, 13),
+            (OrderEndpoint::Single, "/order", origin, Address::ZERO, 14),
+            (OrderEndpoint::Batch, "/orders", origin, Address::ZERO, 15),
+            (
+                OrderEndpoint::Single,
+                "/order",
+                "https://example.org/prefix",
+                Address::ZERO,
+                16,
+            ),
+            (
+                OrderEndpoint::Single,
+                "/order",
+                origin,
+                Address::repeat_byte(1),
+                17,
+            ),
+        ] {
+            let body = format!(r#"{{"owner":"id", "salt":{salt}}}"#).into_bytes();
             let req = creds
-                .order_request(
-                    http.post(format!("http://localhost{path}")),
-                    Address::ZERO,
-                    path,
-                    body.clone(),
-                )
+                .order_request(&http, host, address, endpoint, body.clone())
                 .unwrap()
                 .build()
                 .unwrap();
+            assert_eq!(req.url().as_str(), format!("{host}{path}"));
             let h = req.headers();
             let ts = h[POLY_TS_HEADER].to_str().unwrap().parse().unwrap();
             assert_eq!(req.body().unwrap().as_bytes().unwrap(), body);
@@ -665,10 +841,7 @@ mod tests {
                 h[POLY_SIG_HEADER],
                 build_hmac_signature_bytes(b"test", ts, "POST", path, Some(&body)).unwrap()
             );
-            assert_eq!(
-                h[POLY_ADDR_HEADER],
-                encode_prefixed(Address::ZERO.as_slice())
-            );
+            assert_eq!(h[POLY_ADDR_HEADER], encode_prefixed(address.as_slice()));
             assert_eq!(h[POLY_API_KEY_HEADER], "id");
             assert_eq!(h[POLY_PASS_HEADER], "pass");
             assert!(h[POLY_PASS_HEADER].is_sensitive());
