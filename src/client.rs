@@ -577,19 +577,24 @@ impl ClobClient {
     /// Get order book for a token
     pub async fn get_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
         let book = self.fetch_order_book(token_id).await?;
-        if book.asset_id == token_id {
-            self.order_metadata.check_book(&book);
-        }
+        self.observe_order_book(token_id, &book);
         Ok(book)
     }
 
-    async fn fetch_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
-        let response = self
-            .http_client
+    fn observe_order_book(&self, token_id: &str, book: &OrderBookSummary) {
+        if book.asset_id == token_id {
+            self.order_metadata.check_book(book);
+        }
+    }
+
+    fn order_book_request(&self, token_id: &str) -> RequestBuilder {
+        self.http_client
             .get(format!("{}/book", self.base_url))
             .query(&[("token_id", token_id)])
-            .send()
-            .await?;
+    }
+
+    async fn fetch_order_book(&self, token_id: &str) -> Result<OrderBookSummary> {
+        let response = self.order_book_request(token_id).send().await?;
         let response = Self::ensure_success(response).await?;
 
         Self::parse_json_response(response).await
@@ -2505,17 +2510,19 @@ impl ClobClient {
         Self::parse_json_response(response).await
     }
 
+    fn simplified_markets_request(&self, next_cursor: Option<&str>) -> RequestBuilder {
+        self.http_client
+            .get(format!("{}/simplified-markets", self.base_url))
+            .query(&[("next_cursor", next_cursor.unwrap_or("MA=="))])
+    }
+
     /// Get simplified markets with pagination
     pub async fn get_simplified_markets(
         &self,
         next_cursor: Option<&str>,
     ) -> Result<crate::types::SimplifiedMarketsResponse> {
-        let next_cursor = next_cursor.unwrap_or("MA=="); // INITIAL_CURSOR
-
         let response = self
-            .http_client
-            .get(format!("{}/simplified-markets", self.base_url))
-            .query(&[("next_cursor", next_cursor)])
+            .simplified_markets_request(next_cursor)
             .send()
             .await
             .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
