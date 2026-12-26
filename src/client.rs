@@ -263,13 +263,11 @@ impl ClobClient {
     where
         T: DeserializeOwned,
     {
-        let mut bytes = response
+        let bytes = response
             .bytes()
             .await
-            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?
-            .to_vec();
-
-        crate::decode::fast_parse::parse_json_fast(&mut bytes)
+            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?;
+        crate::decode::fast_parse::parse_json_body(bytes)
     }
 
     fn build_client(
