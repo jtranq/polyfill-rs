@@ -317,6 +317,34 @@ impl ClobClient {
         Self::build_client(host, 137, http_client, ClientAuthConfig::default())
     }
 
+    /// Use a different HTTP client while sharing order metadata and fee caches.
+    /// The returned client retains the same credentials and has its own keepalive worker.
+    /// The supplied HTTP client controls timeouts, proxies and default headers.
+    ///
+    /// Build a fresh pool to keep bulk downloads off the trading connection.
+    /// Cloning a reqwest client would reuse the same pool.
+    ///
+    /// ```no_run
+    /// # async fn example(trading: &polyfill_rs::ClobClient) -> polyfill_rs::errors::Result<()> {
+    /// let pool = polyfill_rs::http_config::create_optimized_client()?;
+    /// let markets = trading.with_http_client(pool);
+    /// let page = markets.get_simplified_markets(None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_http_client(&self, http_client: Client) -> Self {
+        let manager = crate::connection_manager::ConnectionManager::new(
+            http_client.clone(),
+            self.base_url.clone(),
+        );
+        Self {
+            http_client,
+            connection_manager: Some(Arc::new(manager)),
+            ..self.clone()
+        }
+    }
+
     /// Use this exchange for all orders signed by the returned client. Connections,
     /// metadata, fee caches and the heartbeat sender are shared with the original.
     /// Choose once per market with `client.for_exchange(market.exchange()?)`.
@@ -3378,6 +3406,66 @@ mod tests {
         args.price = dec!(0.50);
         client.create_order(&args, Some(&opts)).await.unwrap();
         tick.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn separate_http_pools_share_metadata_but_run_keepalive_independently() {
+        use rust_decimal_macros::dec;
+        use std::time::Duration;
+
+        let mut server = Server::new_async().await;
+        let trading = create_test_client_with_l2_auth(&server.url());
+        let pool = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("market-data")
+            .build()
+            .unwrap();
+        let reads = trading.with_http_client(pool);
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .create_async()
+            .await;
+        let book = server
+            .mock("GET", "/book?token_id=123")
+            .match_header("user-agent", "market-data")
+            .with_body(market_order_book().to_string())
+            .create_async()
+            .await;
+        let ping = server
+            .mock("GET", "/time")
+            .match_header("user-agent", "market-data")
+            .with_body("123")
+            .create_async()
+            .await;
+
+        let path = trading
+            .prepare_order_path("123", None, None, None)
+            .await
+            .unwrap();
+        let sign = || path.create_limit_order(Side::BUY, dec!(0.5), dec!(10), None);
+        assert!(sign().is_ok());
+        assert!(reads.get_order_book("123").await.unwrap().neg_risk);
+        assert!(sign().is_err());
+
+        reads.start_keepalive(Duration::from_secs(60)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ping.matched_async().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!trading.connection_manager.as_ref().unwrap().is_running());
+        reads.stop_keepalive().await;
+        for mock in [tick, risk, book, ping] {
+            mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
