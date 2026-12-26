@@ -312,7 +312,7 @@ async fn direct_books_invalidate_prepared_orders_and_http_errors_retire_the_sock
         .create_async()
         .await;
     let page = server
-        .mock("GET", "/simplified-markets?next_cursor=MA%3D%3D")
+        .mock("GET", "/simplified-markets?next_cursor=MA==")
         .with_status(503)
         .with_header("Retry-After", "30")
         .expect(1)

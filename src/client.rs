@@ -2514,9 +2514,23 @@ impl ClobClient {
     }
 
     fn simplified_markets_request(&self, next_cursor: Option<&str>) -> RequestBuilder {
+        let cursor = next_cursor.unwrap_or("MA==");
+        // The CDN keys pages by the literal query. Preserve Base64 padding
+        // like the official client so both clients share one cache entry.
+        if cursor.ends_with('=')
+            && cursor
+                .trim_end_matches('=')
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return self.http_client.get(format!(
+                "{}/simplified-markets?next_cursor={cursor}",
+                self.base_url
+            ));
+        }
         self.http_client
             .get(format!("{}/simplified-markets", self.base_url))
-            .query(&[("next_cursor", next_cursor.unwrap_or("MA=="))])
+            .query(&[("next_cursor", cursor)])
     }
 
     /// Fetch a page of simplified markets. Repeated reads still contact the server.
