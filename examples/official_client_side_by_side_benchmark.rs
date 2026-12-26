@@ -7,6 +7,7 @@
 //! Optional env vars:
 //! - `POLYMARKET_BENCH_HOST` defaults to `https://clob.polymarket.com`
 //! - `POLYMARKET_BENCH_ITERATIONS` defaults to `20`
+//! - `POLYMARKET_BENCH_CONNECTION_PAIRS` defaults to `10` fresh clients per SDK and must be even
 //! - `POLYMARKET_BENCH_WARMUPS` defaults to `3`
 //! - `POLYMARKET_BENCH_PARSE_ITERATIONS` defaults to `200`
 //! - `POLYMARKET_BENCH_DELAY_MS` defaults to `100`
@@ -82,7 +83,7 @@ fn calc_stats(times: &[Duration]) -> Option<Stats> {
 
     let mut values: Vec<f64> = times
         .iter()
-        .map(|duration| duration.as_micros() as f64 / 1000.0)
+        .map(|duration| duration.as_secs_f64() * 1000.0)
         .collect();
     values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -109,31 +110,20 @@ fn print_stats(name: &str, stats: Option<Stats>, successes: usize, attempts: usi
     match stats {
         Some(stats) => {
             println!(
-                "  p50/p95/p99: {:.1} / {:.1} / {:.1} ms",
+                "  p50/p95/p99: {:.3} / {:.3} / {:.3} ms",
                 stats.p50_ms, stats.p95_ms, stats.p99_ms
             );
             println!(
-                "  mean:        {:.1} ms +/- {:.1} ms",
+                "  mean:        {:.3} ms +/- {:.3} ms",
                 stats.mean_ms, stats.std_dev_ms
             );
             println!(
-                "  range:       {:.1} - {:.1} ms",
+                "  range:       {:.3} - {:.3} ms",
                 stats.min_ms, stats.max_ms
             );
             println!("  success:     {successes}/{attempts}");
         },
         None => println!("  success:     0/{attempts}"),
-    }
-}
-
-fn print_single(name: &str, sample: &Result<Sample, String>) {
-    match sample {
-        Ok(sample) => println!(
-            "{name}: {:.1} ms ({} items)",
-            sample.elapsed.as_micros() as f64 / 1000.0,
-            sample.count
-        ),
-        Err(error) => println!("{name}: ERROR - {error}"),
     }
 }
 
@@ -161,31 +151,55 @@ async fn time_official_typed(client: &OfficialClient) -> Result<Sample, String> 
     })
 }
 
-async fn time_polyfill_cold(host: &str) -> Result<Sample, String> {
-    let start = Instant::now();
-    let client = ClobClient::new(host);
-    let page = client
-        .get_simplified_markets(Some(INITIAL_CURSOR))
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(Sample {
-        elapsed: start.elapsed(),
-        count: page.data.len(),
-    })
-}
+// Fresh clients have empty connection pools. DNS, the CDN and the process
+// itself can still be warm, so alternate which client runs first.
+async fn run_connection_pairs(host: &str, pairs: usize, delay: Duration) -> BenchResult<()> {
+    let mut cold = [Vec::with_capacity(pairs), Vec::with_capacity(pairs)];
+    let mut warm = [Vec::with_capacity(pairs), Vec::with_capacity(pairs)];
+    let mut setup = [Vec::with_capacity(pairs), Vec::with_capacity(pairs)];
+    for i in 0..pairs {
+        let mut count = None;
+        for side in [i % 2, 1 - i % 2] {
+            let start = Instant::now();
+            let (first, second) = if side == 0 {
+                let client = ClobClient::new(host);
+                setup[side].push(start.elapsed());
+                let first = time_polyfill_typed(&client).await?;
+                tokio::time::sleep(delay).await;
+                (first, time_polyfill_typed(&client).await?)
+            } else {
+                let client = OfficialClient::new(host, OfficialConfig::default())?;
+                setup[side].push(start.elapsed());
+                let first = time_official_typed(&client).await?;
+                tokio::time::sleep(delay).await;
+                (first, time_official_typed(&client).await?)
+            };
+            if first.count == 0
+                || first.count != second.count
+                || first.count != *count.get_or_insert(first.count)
+            {
+                return Err("Connection samples returned different or empty market pages".into());
+            }
+            cold[side].push(setup[side][i] + first.elapsed);
+            warm[side].push(second.elapsed);
+            tokio::time::sleep(delay).await;
+        }
+    }
 
-async fn time_official_cold(host: &str) -> Result<Sample, String> {
-    let start = Instant::now();
-    let client =
-        OfficialClient::new(host, OfficialConfig::default()).map_err(|error| error.to_string())?;
-    let page = client
-        .simplified_markets(Some(INITIAL_CURSOR.to_string()))
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(Sample {
-        elapsed: start.elapsed(),
-        count: page.data.len(),
-    })
+    for (title, samples) in [
+        ("Client construction only", setup),
+        ("Cold start: construction and first typed request", cold),
+        (
+            "Warm connection: second typed request on the same client",
+            warm,
+        ),
+    ] {
+        println!("{title}");
+        print_stats("polyfill-rs", calc_stats(&samples[0]), pairs, pairs);
+        print_stats("rs-clob-client-v2", calc_stats(&samples[1]), pairs, pairs);
+        println!();
+    }
+    Ok(())
 }
 
 async fn time_reqwest_raw(client: &reqwest::Client, url: &str) -> Result<Sample, String> {
@@ -194,6 +208,7 @@ async fn time_reqwest_raw(client: &reqwest::Client, url: &str) -> Result<Sample,
         .get(url)
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|error| error.to_string())?
         .bytes()
         .await
@@ -209,7 +224,7 @@ async fn run_typed_pairs(
     official_client: &OfficialClient,
     iterations: usize,
     delay: Duration,
-) -> (Vec<Duration>, Vec<Duration>) {
+) -> BenchResult<(Vec<Duration>, Vec<Duration>)> {
     let mut polyfill_times = Vec::with_capacity(iterations);
     let mut official_times = Vec::with_capacity(iterations);
 
@@ -227,24 +242,29 @@ async fn run_typed_pairs(
             (polyfill_result, official_result)
         };
 
-        if let Ok(sample) = polyfill_result {
-            polyfill_times.push(sample.elapsed);
+        let (ours, sdk) = (polyfill_result?, official_result?);
+        if ours.count == 0 || ours.count != sdk.count {
+            return Err("Typed samples returned different or empty market pages".into());
         }
-        if let Ok(sample) = official_result {
-            official_times.push(sample.elapsed);
-        }
+        polyfill_times.push(ours.elapsed);
+        official_times.push(sdk.elapsed);
 
         tokio::time::sleep(delay).await;
     }
 
-    (polyfill_times, official_times)
+    Ok((polyfill_times, official_times))
 }
 
-async fn run_raw_warmups(variants: &[RawHttpVariant], url: &str, delay: Duration) {
+async fn run_raw_warmups(
+    variants: &[RawHttpVariant],
+    url: &str,
+    delay: Duration,
+) -> BenchResult<()> {
     for variant in variants {
-        let _ = time_reqwest_raw(&variant.client, url).await;
+        time_reqwest_raw(&variant.client, url).await?;
         tokio::time::sleep(delay).await;
     }
+    Ok(())
 }
 
 async fn run_raw_matrix(
@@ -252,20 +272,22 @@ async fn run_raw_matrix(
     url: &str,
     iterations: usize,
     delay: Duration,
-) -> Vec<Vec<Duration>> {
+) -> BenchResult<Vec<Vec<Duration>>> {
     let mut samples = vec![Vec::with_capacity(iterations); variants.len()];
 
     for iteration in 0..iterations {
         for offset in 0..variants.len() {
             let idx = (iteration + offset) % variants.len();
-            if let Ok(sample) = time_reqwest_raw(&variants[idx].client, url).await {
-                samples[idx].push(sample.elapsed);
+            let sample = time_reqwest_raw(&variants[idx].client, url).await?;
+            if sample.count == 0 {
+                return Err("Empty HTTP response".into());
             }
+            samples[idx].push(sample.elapsed);
             tokio::time::sleep(delay).await;
         }
     }
 
-    samples
+    Ok(samples)
 }
 
 async fn run_typed_warmups(
@@ -273,13 +295,14 @@ async fn run_typed_warmups(
     official_client: &OfficialClient,
     warmups: usize,
     delay: Duration,
-) {
+) -> BenchResult<()> {
     for _ in 0..warmups {
-        let _ = time_polyfill_typed(polyfill_client).await;
+        time_polyfill_typed(polyfill_client).await?;
         tokio::time::sleep(delay).await;
-        let _ = time_official_typed(official_client).await;
+        time_official_typed(official_client).await?;
         tokio::time::sleep(delay).await;
     }
+    Ok(())
 }
 
 fn official_headers() -> reqwest::header::HeaderMap {
@@ -426,6 +449,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "https://clob.polymarket.com".to_string());
     let url = format!("{host}/simplified-markets?next_cursor={INITIAL_CURSOR}");
     let iterations = env_usize("POLYMARKET_BENCH_ITERATIONS", 20);
+    let pairs = match std::env::var("POLYMARKET_BENCH_CONNECTION_PAIRS") {
+        Ok(value) => value.parse::<usize>()?,
+        Err(std::env::VarError::NotPresent) => 10,
+        Err(error) => return Err(error.into()),
+    };
+    if pairs < 2 || !pairs.is_multiple_of(2) {
+        return Err("POLYMARKET_BENCH_CONNECTION_PAIRS must be positive and even".into());
+    }
     let warmups = env_usize("POLYMARKET_BENCH_WARMUPS", 3);
     let parse_iterations = env_usize("POLYMARKET_BENCH_PARSE_ITERATIONS", 200);
     let delay = Duration::from_millis(env_u64("POLYMARKET_BENCH_DELAY_MS", 100));
@@ -436,6 +467,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=======================================================");
     println!("Endpoint: {url}");
     println!("Iterations: {iterations}");
+    println!("Fresh connection pairs: {pairs}");
     println!("Warmups: {warmups}");
     println!("Parse iterations: {parse_iterations}");
     println!("Delay: {} ms", delay.as_millis());
@@ -443,14 +475,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("rs-clob-client-v2 version: {OFFICIAL_SDK_VERSION}");
     println!();
 
-    println!("Cold start: client construction + first typed request");
-    println!("-------------------------------------------------------");
-    let polyfill_cold = time_polyfill_cold(&host).await;
-    tokio::time::sleep(delay).await;
-    let official_cold = time_official_cold(&host).await;
-    print_single("polyfill-rs", &polyfill_cold);
-    print_single("rs-clob-client-v2", &official_cold);
-    println!();
+    run_connection_pairs(&host, pairs, delay).await?;
 
     let polyfill_client = ClobClient::new(&host);
     let official_client = OfficialClient::new(&host, OfficialConfig::default())?;
@@ -462,21 +487,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
     }
 
-    run_typed_warmups(&polyfill_client, &official_client, warmups, delay).await;
-
-    println!("Warm connection: first typed request after warmup");
-    println!("-------------------------------------------------------");
-    let polyfill_warm = time_polyfill_typed(&polyfill_client).await;
-    tokio::time::sleep(delay).await;
-    let official_warm = time_official_typed(&official_client).await;
-    print_single("polyfill-rs", &polyfill_warm);
-    print_single("rs-clob-client-v2", &official_warm);
-    println!();
+    run_typed_warmups(&polyfill_client, &official_client, warmups, delay).await?;
 
     println!("Steady state: typed client total time");
     println!("-------------------------------------------------------");
     let (polyfill_typed_times, official_typed_times) =
-        run_typed_pairs(&polyfill_client, &official_client, iterations, delay).await;
+        run_typed_pairs(&polyfill_client, &official_client, iterations, delay).await?;
     print_stats(
         "polyfill-rs",
         calc_stats(&polyfill_typed_times),
@@ -494,8 +510,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Steady state: network-only byte fetch transport matrix");
     println!("-------------------------------------------------------");
-    run_raw_warmups(&raw_http_variants, &url, delay).await;
-    let raw_samples = run_raw_matrix(&raw_http_variants, &url, iterations, delay).await;
+    run_raw_warmups(&raw_http_variants, &url, delay).await?;
+    let raw_samples = run_raw_matrix(&raw_http_variants, &url, iterations, delay).await?;
     for (variant, samples) in raw_http_variants.iter().zip(raw_samples.iter()) {
         print_stats(variant.name, calc_stats(samples), samples.len(), iterations);
         println!();
@@ -509,6 +525,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .get(&url)
         .send()
         .await?
+        .error_for_status()?
         .bytes()
         .await?
         .to_vec();
