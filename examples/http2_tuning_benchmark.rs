@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("HTTP/2 Configuration Tuning Benchmark");
     println!("======================================\n");
-    println!("Testing various HTTP/2 settings to find optimal configuration");
+    println!("Comparing HTTP/2 flow control and frame sizes");
+    println!("Keepalive is excluded because the requests do not leave the connection idle.");
     println!("Each configuration runs 20 iterations\n");
 
     // Test matrix
@@ -29,13 +30,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None,            // Default (16KB)
         Some(32 * 1024), // 32KB
         Some(64 * 1024), // 64KB
-    ];
-
-    let keep_alive_intervals = vec![
-        Duration::from_secs(10),
-        Duration::from_secs(20),
-        Duration::from_secs(30),
-        Duration::from_secs(60),
     ];
 
     // Test 1: Baseline (default client)
@@ -82,7 +76,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Test 3: Connection window sizes (with best stream window from above)
+    // Test 3: Connection window sizes (with a fixed 2 MiB stream window)
     println!("\n\nTest 3: Connection Window Sizes");
     println!("================================");
 
@@ -129,30 +123,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(s) => format!("Frame: {}KB", s / 1024),
         };
 
-        let mean = test_config(client, &name).await?;
-
-        if mean < best_mean {
-            best_mean = mean;
-            best_config = name;
-        }
-    }
-
-    // Test 5: Keep-alive intervals
-    println!("\n\nTest 5: Keep-Alive Intervals");
-    println!("=============================");
-    for interval in &keep_alive_intervals {
-        let client = ClientBuilder::new()
-            .http2_initial_stream_window_size(default_stream_window)
-            .http2_initial_connection_window_size(4 * 1024 * 1024)
-            .http2_keep_alive_interval(*interval)
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()?;
-
-        let name = format!("Keep-alive: {}s", interval.as_secs());
         let mean = test_config(client, &name).await?;
 
         if mean < best_mean {
