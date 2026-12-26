@@ -79,8 +79,9 @@ fn build_http_client(
     let mut builder = reqwest::ClientBuilder::new()
         .no_proxy()
         .default_headers(polymarket_default_headers())
-        .http2_adaptive_window(true)
+        // Adaptive flow control overrides both windows and stalls large first responses.
         .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(max_connections)
         .pool_idle_timeout(Duration::from_secs(90));
@@ -310,7 +311,7 @@ impl ClobClient {
         }
     }
 
-    /// Create a new client with optimized HTTP/2 settings (benchmarked 11.4% faster)
+    /// Create a client with a reusable connection pool and fixed HTTP/2 receive windows.
     /// Connection prewarming is explicit through [`ClobClient::prewarm_connections`].
     pub fn new(host: &str) -> Self {
         let http_client = build_http_client(host, None, None);
