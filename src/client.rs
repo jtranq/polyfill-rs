@@ -600,7 +600,13 @@ impl ClobClient {
             .await?;
         let response = Self::ensure_success(response).await?;
 
-        Self::parse_json_response(response).await
+        // A midpoint is a single decimal. Parse the response in place without
+        // allocating a mutable copy or building a SIMD tape.
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Get spread for a token
@@ -3206,6 +3212,32 @@ mod tests {
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.mid, Decimal::from_str("0.755").unwrap());
+    }
+
+    #[tokio::test]
+    async fn midpoint_decoding_preserves_decimal_scale_and_rejects_invalid_quotes() {
+        let mut server = Server::new_async().await;
+        let client = create_test_client(&server.url());
+        let valid = server
+            .mock("GET", "/midpoint?token_id=1")
+            .with_body(r#"{"mid":"0.123400","extra":true}"#)
+            .create_async()
+            .await;
+        let invalid = server
+            .mock("GET", "/midpoint?token_id=2")
+            .with_body(r#"{"mid":"invalid"}"#)
+            .create_async()
+            .await;
+        assert_eq!(
+            client.get_midpoint("1").await.unwrap().mid.to_string(),
+            "0.123400"
+        );
+        assert!(matches!(
+            client.get_midpoint("2").await,
+            Err(PolyfillError::Parse { .. })
+        ));
+        valid.assert_async().await;
+        invalid.assert_async().await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
