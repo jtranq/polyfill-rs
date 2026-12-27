@@ -2,11 +2,11 @@ use reqwest::ClientBuilder;
 use std::time::{Duration, Instant};
 
 #[tokio::main]
-#[allow(unused_assignments)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("HTTP/2 Configuration Tuning Benchmark");
     println!("======================================\n");
-    println!("Testing various HTTP/2 settings to find optimal configuration");
+    println!("Comparing HTTP/2 flow control and frame sizes");
+    println!("Keepalive is excluded because the requests do not leave the connection idle.");
     println!("Each configuration runs 20 iterations\n");
 
     // Test matrix
@@ -32,29 +32,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(64 * 1024), // 64KB
     ];
 
-    let keep_alive_intervals = vec![
-        Duration::from_secs(10),
-        Duration::from_secs(20),
-        Duration::from_secs(30),
-        Duration::from_secs(60),
-    ];
-
-    let mut best_config = None;
-    let mut best_mean = f64::MAX;
-
     // Test 1: Baseline (default client)
     println!("Baseline: Default Client");
     println!("-------------------------");
     let baseline_mean = test_config(reqwest::Client::new(), "Default").await?;
-    best_mean = baseline_mean;
-    best_config = Some("Default Client".to_string());
+    let mut best_mean = baseline_mean;
+    let mut best_config = "Default Client".to_string();
+
+    // Adaptive mode overrides both initial window sizes. Test it separately.
+    for (name, builder) in [
+        ("Adaptive", ClientBuilder::new().http2_adaptive_window(true)),
+        (
+            "Fixed 512 KiB stream, 2 MiB connection",
+            ClientBuilder::new()
+                .http2_initial_stream_window_size(512 * 1024)
+                .http2_initial_connection_window_size(2 * 1024 * 1024),
+        ),
+    ] {
+        let mean = test_config(builder.build()?, name).await?;
+        if mean < best_mean {
+            best_mean = mean;
+            best_config = name.to_owned();
+        }
+    }
 
     // Test 2: Stream window sizes (with default connection window)
     println!("\n\nTest 2: Stream Window Sizes");
     println!("============================");
     for stream_window in &stream_windows {
         let client = ClientBuilder::new()
-            .http2_adaptive_window(true)
             .http2_initial_stream_window_size(*stream_window as u32)
             .tcp_nodelay(true)
             .pool_max_idle_per_host(10)
@@ -66,11 +72,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if mean < best_mean {
             best_mean = mean;
-            best_config = Some(name.clone());
+            best_config = name;
         }
     }
 
-    // Test 3: Connection window sizes (with best stream window from above)
+    // Test 3: Connection window sizes (with a fixed 2 MiB stream window)
     println!("\n\nTest 3: Connection Window Sizes");
     println!("================================");
 
@@ -79,7 +85,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for conn_window in &connection_windows {
         let client = ClientBuilder::new()
-            .http2_adaptive_window(true)
             .http2_initial_stream_window_size(default_stream_window)
             .http2_initial_connection_window_size(*conn_window as u32)
             .tcp_nodelay(true)
@@ -92,7 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if mean < best_mean {
             best_mean = mean;
-            best_config = Some(name.clone());
+            best_config = name;
         }
     }
 
@@ -101,7 +106,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================");
     for frame_size in &max_frame_sizes {
         let mut builder = ClientBuilder::new()
-            .http2_adaptive_window(true)
             .http2_initial_stream_window_size(default_stream_window)
             .http2_initial_connection_window_size(4 * 1024 * 1024)
             .tcp_nodelay(true)
@@ -123,32 +127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         if mean < best_mean {
             best_mean = mean;
-            best_config = Some(name.clone());
-        }
-    }
-
-    // Test 5: Keep-alive intervals
-    println!("\n\nTest 5: Keep-Alive Intervals");
-    println!("=============================");
-    for interval in &keep_alive_intervals {
-        let client = ClientBuilder::new()
-            .http2_adaptive_window(true)
-            .http2_initial_stream_window_size(default_stream_window)
-            .http2_initial_connection_window_size(4 * 1024 * 1024)
-            .http2_keep_alive_interval(*interval)
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(true)
-            .tcp_nodelay(true)
-            .pool_max_idle_per_host(10)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .build()?;
-
-        let name = format!("Keep-alive: {}s", interval.as_secs());
-        let mean = test_config(client, &name).await?;
-
-        if mean < best_mean {
-            best_mean = mean;
-            best_config = Some(name.clone());
+            best_config = name;
         }
     }
 
@@ -157,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("═══════════════════════════════════════");
     println!("            FINAL RESULTS              ");
     println!("═══════════════════════════════════════");
-    println!("\nBest Configuration: {}", best_config.unwrap());
+    println!("\nBest Configuration: {}", best_config);
     println!("Best Mean Latency: {:.1} ms", best_mean);
     println!("\nBaseline (default): {:.1} ms", baseline_mean);
 
@@ -183,36 +162,27 @@ async fn test_config(
     for _ in 0..iterations {
         let start = Instant::now();
 
-        match client
+        let response = client
             .get("https://clob.polymarket.com/simplified-markets?next_cursor=MA==")
             .send()
-            .await
-        {
-            Ok(response) => {
-                if response.status().is_success() {
-                    let _ = response.bytes().await;
-                    times.push(start.elapsed());
-                }
-            },
-            Err(_) => {
-                // Skip failed requests
-                continue;
-            },
+            .await?
+            .error_for_status()?;
+        if response.version() != reqwest::Version::HTTP_2 {
+            return Err("HTTP/2 was not negotiated".into());
         }
+        if response.bytes().await?.is_empty() {
+            return Err("Empty market page".into());
+        }
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
 
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
-    if times.is_empty() {
-        println!("FAILED (all requests failed)");
-        return Ok(f64::MAX);
-    }
-
-    let mean = times.iter().sum::<Duration>().as_millis() as f64 / times.len() as f64;
+    let mean = times.iter().sum::<f64>() / times.len() as f64;
     let variance = times
         .iter()
         .map(|t| {
-            let diff = t.as_millis() as f64 - mean;
+            let diff = t - mean;
             diff * diff
         })
         .sum::<f64>()

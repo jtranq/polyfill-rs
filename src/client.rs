@@ -84,8 +84,9 @@ fn build_http_client(
     let mut builder = reqwest::ClientBuilder::new()
         .no_proxy()
         .default_headers(polymarket_default_headers())
-        .http2_adaptive_window(true)
+        // Adaptive flow control overrides both windows and stalls large first responses.
         .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(max_connections)
         .pool_idle_timeout(Duration::from_secs(90));
@@ -268,13 +269,11 @@ impl ClobClient {
     where
         T: DeserializeOwned,
     {
-        let mut bytes = response
+        let bytes = response
             .bytes()
             .await
-            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?
-            .to_vec();
-
-        crate::decode::fast_parse::parse_json_fast(&mut bytes)
+            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?;
+        crate::decode::fast_parse::parse_json_body(bytes)
     }
 
     fn build_client(
@@ -315,11 +314,39 @@ impl ClobClient {
         }
     }
 
-    /// Create a new client with optimized HTTP/2 settings (benchmarked 11.4% faster)
+    /// Create a client with a reusable connection pool and fixed HTTP/2 receive windows.
     /// Connection prewarming is explicit through [`ClobClient::prewarm_connections`].
     pub fn new(host: &str) -> Self {
         let http_client = build_http_client(host, None, None);
         Self::build_client(host, 137, http_client, ClientAuthConfig::default())
+    }
+
+    /// Use a different HTTP client while sharing order metadata and fee caches.
+    /// The returned client retains the same credentials and has its own keepalive worker.
+    /// The supplied HTTP client controls timeouts, proxies and default headers.
+    ///
+    /// Build a fresh pool to keep bulk downloads off the trading connection.
+    /// Cloning a reqwest client would reuse the same pool.
+    ///
+    /// ```no_run
+    /// # async fn example(trading: &polyfill_rs::ClobClient) -> polyfill_rs::errors::Result<()> {
+    /// let pool = polyfill_rs::http_config::create_optimized_client()?;
+    /// let markets = trading.with_http_client(pool);
+    /// let page = markets.get_simplified_markets(None).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_http_client(&self, http_client: Client) -> Self {
+        let manager = crate::connection_manager::ConnectionManager::new(
+            http_client.clone(),
+            self.base_url.clone(),
+        );
+        Self {
+            http_client,
+            connection_manager: Some(Arc::new(manager)),
+            ..self.clone()
+        }
     }
 
     /// Use this exchange for all orders signed by the returned client. Connections,
@@ -605,7 +632,13 @@ impl ClobClient {
             .await?;
         let response = Self::ensure_success(response).await?;
 
-        Self::parse_json_response(response).await
+        // A midpoint is a single decimal. Parse the response in place without
+        // allocating a mutable copy or building a SIMD tape.
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|e| PolyfillError::network(format!("Failed to read response body: {e}"), e))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     /// Get spread for a token
@@ -3266,6 +3299,32 @@ mod tests {
         assert_eq!(response.mid, Decimal::from_str("0.755").unwrap());
     }
 
+    #[tokio::test]
+    async fn midpoint_decoding_preserves_decimal_scale_and_rejects_invalid_quotes() {
+        let mut server = Server::new_async().await;
+        let client = create_test_client(&server.url());
+        let valid = server
+            .mock("GET", "/midpoint?token_id=1")
+            .with_body(r#"{"mid":"0.123400","extra":true}"#)
+            .create_async()
+            .await;
+        let invalid = server
+            .mock("GET", "/midpoint?token_id=2")
+            .with_body(r#"{"mid":"invalid"}"#)
+            .create_async()
+            .await;
+        assert_eq!(
+            client.get_midpoint("1").await.unwrap().mid.to_string(),
+            "0.123400"
+        );
+        assert!(matches!(
+            client.get_midpoint("2").await,
+            Err(PolyfillError::Parse { .. })
+        ));
+        valid.assert_async().await;
+        invalid.assert_async().await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_get_spread_success() {
         let mut server = Server::new_async().await;
@@ -3436,6 +3495,66 @@ mod tests {
         args.price = dec!(0.50);
         client.create_order(&args, Some(&opts)).await.unwrap();
         tick.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn separate_http_pools_share_metadata_but_run_keepalive_independently() {
+        use rust_decimal_macros::dec;
+        use std::time::Duration;
+
+        let mut server = Server::new_async().await;
+        let trading = create_test_client_with_l2_auth(&server.url());
+        let pool = reqwest::Client::builder()
+            .no_proxy()
+            .user_agent("market-data")
+            .build()
+            .unwrap();
+        let reads = trading.with_http_client(pool);
+        let tick = server
+            .mock("GET", "/tick-size?token_id=123")
+            .with_body(r#"{"minimum_tick_size":"0.01"}"#)
+            .create_async()
+            .await;
+        let risk = server
+            .mock("GET", "/neg-risk?token_id=123")
+            .with_body(r#"{"neg_risk":false}"#)
+            .create_async()
+            .await;
+        let book = server
+            .mock("GET", "/book?token_id=123")
+            .match_header("user-agent", "market-data")
+            .with_body(market_order_book().to_string())
+            .create_async()
+            .await;
+        let ping = server
+            .mock("GET", "/time")
+            .match_header("user-agent", "market-data")
+            .with_body("123")
+            .create_async()
+            .await;
+
+        let path = trading
+            .prepare_order_path("123", None, None, None)
+            .await
+            .unwrap();
+        let sign = || path.create_limit_order(Side::BUY, dec!(0.5), dec!(10), None);
+        assert!(sign().is_ok());
+        assert!(reads.get_order_book("123").await.unwrap().neg_risk);
+        assert!(sign().is_err());
+
+        reads.start_keepalive(Duration::from_secs(60)).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !ping.matched_async().await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!trading.connection_manager.as_ref().unwrap().is_running());
+        reads.stop_keepalive().await;
+        for mock in [tick, risk, book, ping] {
+            mock.assert_async().await;
+        }
     }
 
     #[tokio::test]
