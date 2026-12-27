@@ -140,7 +140,7 @@ pub struct ClobClient {
     market_fees: Arc<Cache<Option<crate::types::ClobFeeDetails>>>,
     builder_fees: Arc<Cache<u32>>,
     fee_cache_ttl: Duration,
-    market_page: Arc<market_pages::PageCache>,
+    market_page: market_pages::PageCache,
     #[allow(dead_code)]
     connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
 }
@@ -313,7 +313,7 @@ impl ClobClient {
             market_fees: Arc::default(),
             builder_fees: Arc::default(),
             fee_cache_ttl: Duration::ZERO,
-            market_page: Arc::default(),
+            market_page: Default::default(),
             connection_manager,
         }
     }
