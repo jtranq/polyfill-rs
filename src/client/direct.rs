@@ -1,4 +1,4 @@
-//! Sequential order submission on an explicitly opened HTTP/1.1 connection.
+//! Sequential order submission and market reads on an explicitly opened HTTP/1.1 connection.
 use super::*;
 use hyper::client::conn::http1;
 use hyper::Uri;
@@ -7,7 +7,8 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioIo;
 use reqwest::{Body, ResponseBuilderExt};
 use tokio::net::TcpStream;
-use tower_service::Service;
+use tower::{service_fn, Service};
+use tower_http::decompression::Decompression;
 
 type Socket = MaybeHttpsStream<TokioIo<TcpStream>>;
 
@@ -16,8 +17,9 @@ struct Session {
     driver: http1::Connection<Socket, Body>,
 }
 
-/// One HTTP/1.1 connection for sequential submissions. The caller drives
-/// both the socket and the response future in the same task.
+/// One HTTP/1.1 connection for sequential submissions and public reads.
+/// Use a separate connection for reads if they could delay a submission.
+/// The caller drives both the socket and the response future in the same task.
 ///
 /// A failed or cancelled exchange retires the socket. Reconcile an ambiguous
 /// result before submitting again. No request is replayed or redirected.
@@ -147,6 +149,22 @@ impl OrderConnection<'_> {
             .await
     }
 
+    /// Fetch a book and check cached order metadata as in [`ClobClient::get_order_book`].
+    pub async fn get_order_book(&mut self, token_id: &str) -> Result<OrderBookSummary> {
+        let book = self.send(self.client.order_book_request(token_id)).await?;
+        self.client.observe_order_book(token_id, &book);
+        Ok(book)
+    }
+
+    /// Read one page of simplified markets on this connection.
+    pub async fn get_simplified_markets(
+        &mut self,
+        next_cursor: Option<&str>,
+    ) -> Result<crate::types::SimplifiedMarketsResponse> {
+        self.send(self.client.simplified_markets_request(next_cursor))
+            .await
+    }
+
     /// Check this connection using the public server time endpoint.
     pub async fn ping(&mut self) -> Result<u64> {
         self.send(
@@ -162,8 +180,8 @@ impl OrderConnection<'_> {
         let url = request.url().clone();
         let mut wire = hyper::Request::new(request.body_mut().take().unwrap_or_default());
         *wire.method_mut() = request.method().clone();
-        *wire.uri_mut() = url
-            .path()
+        let read = request.method() == reqwest::Method::GET;
+        *wire.uri_mut() = url[url::Position::BeforePath..url::Position::AfterQuery]
             .parse()
             .map_err(|_| PolyfillError::config("Invalid order path"))?;
         let headers = wire.headers_mut();
@@ -176,7 +194,7 @@ impl OrderConnection<'_> {
         headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         headers.insert(
             reqwest::header::ACCEPT_ENCODING,
-            HeaderValue::from_static("identity"),
+            HeaderValue::from_static(if read { "gzip" } else { "identity" }),
         );
 
         // Taking ownership before awaiting makes cancellation close the socket.
@@ -190,15 +208,34 @@ impl OrderConnection<'_> {
             let Session { sender, driver } = &mut *session;
             let exchange = async {
                 sender.ready().await.map_err(connection_error)?;
-                let response = sender.send_request(wire).await.map_err(connection_error)?;
+                let response = if read {
+                    // Use the same streaming gzip decoder as the pooled client.
+                    let service = service_fn(|request| sender.send_request(request));
+                    Decompression::new(service)
+                        .call(wire)
+                        .await
+                        .map_err(connection_error)?
+                        .map(Body::wrap)
+                } else {
+                    sender
+                        .send_request(wire)
+                        .await
+                        .map_err(connection_error)?
+                        .map(Body::wrap)
+                };
                 let (parts, body) = response.into_parts();
                 let mut response = hyper::Response::builder()
                     .url(url)
                     .status(parts.status)
-                    .body(Body::wrap(body))
+                    .body(body)
                     .expect("valid response status");
                 *response.headers_mut() = parts.headers;
-                ClobClient::decode_order_response(response.into()).await
+                if read {
+                    let response = ClobClient::ensure_success(response.into()).await?;
+                    ClobClient::parse_json_response(response).await
+                } else {
+                    ClobClient::decode_order_response(response.into()).await
+                }
             };
             tokio::pin!(exchange);
             tokio::select! {
