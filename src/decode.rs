@@ -652,34 +652,57 @@ pub mod fast_parse {
             .map_err(|e| PolyfillError::parse(format!("Invalid address: {}", e), None))
     }
 
-    /// Fast JSON parsing using SIMD instructions when possible
-    /// Falls back to serde_json if simd-json fails
-    /// Note: This requires owned types (no borrowing from input)
-    #[inline]
-    pub fn parse_json_fast<T>(bytes: &mut [u8]) -> Result<T>
-    where
-        T: for<'de> serde::Deserialize<'de>,
-    {
-        // Try SIMD parsing first (2-3x faster)
-        match simd_json::serde::from_slice(bytes) {
-            Ok(val) => Ok(val),
-            Err(_) => {
-                // Fallback to standard serde_json for safety
-                serde_json::from_slice(bytes)
-                    .map_err(|e| PolyfillError::parse(format!("JSON parse error: {}", e), None))
-            },
+    pub(crate) fn parse_json_body<T: serde::de::DeserializeOwned>(body: bytes::Bytes) -> Result<T> {
+        match body.try_into_mut() {
+            Ok(mut bytes) => parse_json_fast(&mut bytes),
+            Err(shared) => parse_json_fast_owned(&shared),
         }
     }
 
-    /// Fast JSON parsing for immutable data
+    /// Parse an owned value, using the input as scratch space when possible.
     #[inline]
-    pub fn parse_json_fast_owned<T>(bytes: &[u8]) -> Result<T>
-    where
-        T: for<'de> serde::Deserialize<'de>,
-    {
-        // Make a mutable copy for SIMD parsing
-        let mut data = bytes.to_vec();
-        parse_json_fast(&mut data)
+    pub fn parse_json_fast<T: serde::de::DeserializeOwned>(bytes: &mut [u8]) -> Result<T> {
+        // simd-json unescapes strings in place, even if a later field fails.
+        // Only an escape can change the bytes needed by the fallback.
+        if bytes.contains(&b'\\') {
+            return parse_json_fast_owned(bytes);
+        }
+        parse_simd(bytes).or_else(|_| parse_fallback(bytes))
+    }
+
+    /// Parse immutable input, keeping the original available for serde_json.
+    #[inline]
+    pub fn parse_json_fast_owned<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+        parse_simd(&mut bytes.to_vec()).or_else(|_| parse_fallback(bytes))
+    }
+
+    fn parse_fallback<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+        serde_json::from_slice(bytes)
+            .map_err(|e| PolyfillError::parse(format!("JSON parse error: {}", e), None))
+    }
+
+    #[inline]
+    fn parse_simd<T: serde::de::DeserializeOwned>(bytes: &mut [u8]) -> simd_json::Result<T> {
+        // Reuse scratch space for books and quotes. A large markets page
+        // should not permanently resize the buffers on every runtime thread.
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<simd_json::Buffers> = Default::default();
+        }
+        if bytes.len() <= 64 * 1024 {
+            SCRATCH
+                .try_with(|cell| {
+                    match cell.try_borrow_mut() {
+                        Ok(mut scratch) => {
+                            simd_json::serde::from_slice_with_buffers(bytes, &mut scratch)
+                        },
+                        // A custom Deserialize implementation can reenter this parser.
+                        Err(_) => simd_json::serde::from_slice(bytes),
+                    }
+                })
+                .unwrap_or_else(|_| simd_json::serde::from_slice(bytes))
+        } else {
+            simd_json::serde::from_slice(bytes)
+        }
     }
 
     /// Fast U256 parsing
@@ -703,6 +726,74 @@ pub mod fast_parse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_fallback_preserves_escaped_book_ids() {
+        // The unknown integer exceeds u64. simd-json has already decoded
+        // the escape in the market ID by the time it rejects the number.
+        let suffix = "b".repeat(63);
+        let expected = format!("0xa{suffix}");
+        let mut json = format!(
+            r#"{{"market":"0x\u0061{suffix}","asset_id":"123","timestamp":"1",
+            "min_order_size":"1","tick_size":"0.01","neg_risk":false,
+            "unknown":18446744073709551616}}"#
+        )
+        .into_bytes();
+
+        // Exercise both sides of the scratch buffer limit.
+        for len in [json.len(), 70_000] {
+            json.resize(len, b' ');
+            let body = bytes::Bytes::from(json.clone());
+            for input in [body.clone(), body] {
+                let book: OrderBookSummary = fast_parse::parse_json_body(input).unwrap();
+                assert_eq!(book.market, expected);
+            }
+            let book: OrderBookSummary = fast_parse::parse_json_fast_owned(&json).unwrap();
+            assert_eq!(book.market, expected);
+            let book: OrderBookSummary = fast_parse::parse_json_fast(&mut json).unwrap();
+            assert_eq!(book.market, expected);
+        }
+    }
+
+    #[test]
+    fn rest_parser_preserves_shared_bytes_and_recovers_after_invalid_json() {
+        use bytes::Bytes;
+        use serde_json::Value;
+
+        let original = br#"{"name":"a\nb"}"#;
+        let shared = Bytes::from(original.to_vec());
+        for body in [
+            shared.clone(),
+            Bytes::from_static(original),
+            Bytes::from(original.to_vec()),
+        ] {
+            assert!(fast_parse::parse_json_body::<Value>(Bytes::from_static(b"{")).is_err());
+            let parsed: Value = fast_parse::parse_json_body(body).unwrap();
+            assert_eq!(parsed["name"], "a\nb");
+            assert_eq!(shared.as_ref(), original);
+        }
+        let large = "x".repeat(70_000);
+        let bytes = Bytes::from(serde_json::to_vec(&large).unwrap());
+        assert_eq!(fast_parse::parse_json_body::<String>(bytes).unwrap(), large);
+    }
+
+    #[test]
+    fn rest_parser_allows_recursive_deserialization() {
+        struct Nested(String);
+        impl<'de> serde::Deserialize<'de> for Nested {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                let mut json =
+                    <String as serde::Deserialize>::deserialize(deserializer)?.into_bytes();
+                fast_parse::parse_json_fast(&mut json)
+                    .map(Nested)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        let result: Nested = fast_parse::parse_json_fast_owned(br#""\"inner\"""#).unwrap();
+        assert_eq!(result.0, "inner");
+    }
 
     #[test]
     fn test_parse_decimal() {
