@@ -21,6 +21,8 @@ futures-util = "0.3"
 
 # HTTP client
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream", "gzip", "rustls", "http2"] }
+# Opt into the faster Rust inflater for gzip responses decoded by reqwest.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"], optional = true }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -80,6 +82,7 @@ env_logger = "0.10"
 default = ["stream"]
 stream = ["tokio-tungstenite"]
 native-signing = ["alloy-signer-local/secp256k1"]
+fast-gzip = ["dep:flate2"]
 side-by-side-benchmark = []
 official-client-benchmark = ["dep:polymarket_client_sdk_v2"]
 
