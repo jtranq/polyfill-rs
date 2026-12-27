@@ -1,18 +1,39 @@
 use super::{ClobClient, PolyfillError, Result};
 use crate::{decode::fast_parse, types::SimplifiedMarketsResponse};
 use bytes::Bytes;
+use hyper_util::client::legacy::connect::HttpInfo;
 use parking_lot::Mutex;
 use reqwest::header::{
     HeaderMap, HeaderValue, CACHE_CONTROL, ETAG, IF_MODIFIED_SINCE, LAST_MODIFIED, VARY,
 };
 use reqwest::{StatusCode, Url};
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 // Keep just the last page. Pagination must not retain the whole market catalogue.
 #[derive(Default)]
 pub(super) struct PageCache(Mutex<Option<Arc<Page>>>);
 
+// Clones can use different HTTP pools with different default headers.
+impl Clone for PageCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+// reqwest adds default headers (including Origin) after building a request.
+// Even a single client can have its public HTTP pool replaced between reads.
+// Only reuse a recent body when the response has the same socket endpoints.
+// Limit the window to one public listing refresh interval.
+fn endpoints(response: &reqwest::Response) -> Option<(SocketAddr, SocketAddr)> {
+    let info = response.extensions().get::<HttpInfo>()?;
+    Some((info.local_addr(), info.remote_addr()))
+}
+
 struct Page {
+    endpoints: (SocketAddr, SocketAddr),
+    stored: Instant,
     url: Url,
     modified: HeaderValue,
     body: Bytes,
@@ -58,7 +79,7 @@ impl PageCache {
             .0
             .lock()
             .as_ref()
-            .filter(|page| page.url == url)
+            .filter(|page| page.url == url && page.stored.elapsed() < Duration::from_secs(30))
             .cloned();
         if let Some(page) = &previous {
             request
@@ -70,6 +91,7 @@ impl PageCache {
         if let Some(page) = previous {
             if response.status() == StatusCode::NOT_MODIFIED
                 && response.url() == &url
+                && endpoints(&response) == Some(page.endpoints)
                 && response.headers().get(LAST_MODIFIED) == Some(&page.modified)
                 && public_page(response.headers())
             {
@@ -87,7 +109,7 @@ impl PageCache {
             }
         }
         let response = ClobClient::ensure_success(response).await?;
-        let Some(modified) = response
+        let Some((modified, endpoints)) = response
             .headers()
             .get(LAST_MODIFIED)
             .filter(|value| {
@@ -99,6 +121,7 @@ impl PageCache {
                         .is_ok_and(|s| chrono::DateTime::parse_from_rfc2822(s).is_ok())
             })
             .cloned()
+            .zip(endpoints(&response))
         else {
             return ClobClient::parse_json_response(response).await;
         };
@@ -109,6 +132,8 @@ impl PageCache {
         let page = fast_parse::parse_json_fast_owned(&body)?;
         if body.len() <= 1024 * 1024 {
             *self.0.lock() = Some(Arc::new(Page {
+                endpoints,
+                stored: Instant::now(),
                 url,
                 modified,
                 body,

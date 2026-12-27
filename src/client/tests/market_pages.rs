@@ -29,23 +29,6 @@ async fn validates_every_read_and_replaces_changed_pages() {
     let mut server = Server::new_async().await;
     let client = ClobClient::new(&server.url());
     seed(&mut server, &client).await;
-    let same = server
-        .mock("GET", PATH)
-        .match_header("if-modified-since", FIRST)
-        .with_status(304)
-        .with_header("cache-control", "public, max-age=30")
-        .with_header("last-modified", FIRST)
-        .create_async()
-        .await;
-    let response = client
-        .clone()
-        .get_simplified_markets(Some("MA=="))
-        .await
-        .unwrap();
-    assert_eq!(response.next_cursor.as_deref(), Some("old"));
-    same.assert_async().await;
-    same.remove_async().await;
-
     let changed = page(&mut server, SECOND, "new")
         .match_header("if-modified-since", FIRST)
         .create_async()
@@ -162,4 +145,101 @@ async fn malformed_and_oversized_responses_are_not_reused() {
     oversized.assert_async().await;
     oversized.remove_async().await;
     seed(&mut server, &client).await;
+}
+
+fn pool(origin: &str) -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(reqwest::header::ORIGIN, origin.parse().unwrap());
+    reqwest::Client::builder()
+        .no_proxy()
+        .default_headers(headers)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn different_origins_with_the_same_timestamp_have_distinct_pages() {
+    let mut server = Server::new_async().await;
+    let mut first = ClobClient::new(&server.url());
+    first.http_client = pool("https://one.example");
+    let mut second = first.clone();
+    second.http_client = pool("https://two.example");
+    let first_page = page(&mut server, FIRST, "one")
+        .match_header("origin", "https://one.example")
+        .create_async()
+        .await;
+    let second_page = page(&mut server, FIRST, "two")
+        .match_header("origin", "https://two.example")
+        .match_header("if-modified-since", Matcher::Missing)
+        .create_async()
+        .await;
+    let one = first.get_simplified_markets(None).await.unwrap();
+    assert_eq!(one.next_cursor.as_deref(), Some("one"));
+    let two = second.get_simplified_markets(None).await.unwrap();
+    assert_eq!(two.next_cursor.as_deref(), Some("two"));
+    first_page.assert_async().await;
+    second_page.assert_async().await;
+}
+
+#[tokio::test]
+async fn replacing_the_http_client_requires_a_fresh_body() {
+    let mut server = Server::new_async().await;
+    let mut client = ClobClient::new(&server.url());
+    seed(&mut server, &client).await;
+    client.http_client = pool("https://other.example");
+    let conditional = server
+        .mock("GET", PATH)
+        .match_header("origin", "https://other.example")
+        .match_header("if-modified-since", FIRST)
+        .with_status(304)
+        .with_header("cache-control", "public")
+        .with_header("vary", "Origin, Accept-Encoding")
+        .with_header("last-modified", FIRST)
+        .create_async()
+        .await;
+    let full = page(&mut server, FIRST, "other")
+        .match_header("origin", "https://other.example")
+        .match_header("if-modified-since", Matcher::Missing)
+        .create_async()
+        .await;
+    let response = client.get_simplified_markets(None).await.unwrap();
+    assert_eq!(response.next_cursor.as_deref(), Some("other"));
+    conditional.assert_async().await;
+    full.assert_async().await;
+}
+
+#[tokio::test]
+async fn reuses_a_revalidated_page_on_a_warm_connection() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    // mockito closes each connection. Keep one socket open for both reads.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = ClobClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let server = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut socket = BufReader::new(socket);
+        let page = r#"{"limit":1000,"count":0,"next_cursor":"old","data":[]}"#;
+        for (status, body) in [("200 OK", page), ("304 Not Modified", "")] {
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(socket.read_line(&mut headers).await.unwrap(), 0);
+            }
+            assert_eq!(
+                headers.to_ascii_lowercase().contains("if-modified-since:"),
+                body.is_empty()
+            );
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nCache-Control: public\r\nLast-Modified: {FIRST}\r\nVary: Origin, Accept-Encoding\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    for cursor in [None, Some("MA==")] {
+        let page = client.get_simplified_markets(cursor).await.unwrap();
+        assert_eq!(page.next_cursor.as_deref(), Some("old"));
+    }
+    server.await.unwrap();
 }
