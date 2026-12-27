@@ -1,6 +1,6 @@
 use super::*;
 
-const PATH: &str = "/simplified-markets?next_cursor=MA%3D%3D";
+const PATH: &str = "/simplified-markets?next_cursor=MA==";
 const FIRST: &str = "Sat, 26 Dec 2026 12:00:00 GMT";
 const SECOND: &str = "Sat, 26 Dec 2026 12:00:30 GMT";
 
@@ -242,4 +242,27 @@ async fn reuses_a_revalidated_page_on_a_warm_connection() {
         assert_eq!(page.next_cursor.as_deref(), Some("old"));
     }
     server.await.unwrap();
+}
+
+#[test]
+fn cursor_padding_is_literal_and_other_characters_are_escaped() {
+    let client = ClobClient::new("https://example.org");
+    for (cursor, expected) in [
+        (None, "MA=="),
+        (Some("MA=="), "MA=="),
+        (Some("MTA="), "MTA="),
+        (Some("abc-_123"), "abc-_123"),
+        (Some("A/+= &"), "A%2F%2B%3D+%26"),
+        (Some("a&b=#="), "a%26b%3D%23%3D"),
+        (Some("%3D="), "%253D%3D"),
+    ] {
+        let req = client.simplified_markets_request(cursor).build().unwrap();
+        let url = req.url();
+        assert_eq!(url.query().unwrap(), format!("next_cursor={expected}"));
+        assert_eq!(url.query_pairs().count(), 1);
+        assert_eq!(
+            url.query_pairs().next().unwrap().1,
+            cursor.unwrap_or("MA==")
+        );
+    }
 }
