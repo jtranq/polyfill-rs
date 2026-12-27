@@ -53,87 +53,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Choosing the exchange
 
-A `v1` market uses Exchange V2 tokens. A `v2` market uses Exchange V3 positions. Choose once when you load the market so repeated orders need no extra lookup.
-
-```rust
-let market = client.get_market(condition_id).await?;
-let trader = client.for_exchange(market.exchange()?);
-let id = &market.tokens[0].token_id;
-let path = trader.prepare_order_path(id, None, None, None).await?;
-```
-
-Use `trader` for limit orders, market orders and prepared paths. It shares connections, caches and heartbeat coordination with `client`. The original client defaults to Exchange V2. The compact response from `get_clob_market_info` also provides `exchange()`. An omitted version selects V2. An unknown version returns an error.
-
-If you already have a position ID from [Gamma](https://docs.polymarket.com/market-data/market-details#market-outcomes), use `client.for_exchange(polyfill_rs::Exchange::V3)` and pass the position ID in `token_id`. The wire field is still `tokenId`. Exchange V3 uses one signing contract for all markets and skips the negative risk lookup.
-
-For [position allowances](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations) use `AssetType::CONDITIONAL_V2` and the position ID in `BalanceAllowanceParams::token_id` for both `update_balance_allowance` and `get_balance_allowance`. Use `trader.get_exchange_address()` to find the matching entry in `allowances`.
+`client.for_exchange(market.exchange()?)` returns a client that uses Exchange V2 tokens for `v1` markets and Exchange V3 positions for `v2` markets. For [V3 allowances](https://docs.polymarket.com/migrate/polymarket-v2/api-integrations), use `AssetType::CONDITIONAL_V2` and pass the position ID in `token_id`.
 
 ## Trading heartbeats
 
-**The first accepted heartbeat enables timeout cancellation for every open order under that API key across markets and processes.** Use one coordinated sender per key. A WebSocket `PING` does not count. See [Polymarket's heartbeat rules](https://docs.polymarket.com/trading/manage-orders#order-heartbeats).
+**After the first accepted heartbeat, a [10-second lapse](https://docs.polymarket.com/trading/manage-orders#order-heartbeats) can trigger cancellation of every open order under that API key.**
 
-`client.trading_heartbeats()?` creates an idle stream. Poll it continuously with `futures::StreamExt::next` alongside your strategy. The first poll sends a heartbeat. Wait for acceptance before quoting. The stream sends every five seconds and yields the new ID after each acceptance. A mismatched ID gets one retry. A failed send or missed deadline ends the stream with an error. Stop quoting and reconcile open orders and fills before restarting. For manual scheduling use `client.post_heartbeat("")` once and pass each returned ID to the next call.
-
-Cancel and verify open orders before you stop polling. Dropping the stream leaves the deadline active. There is no disarm endpoint. After ten seconds without an accepted heartbeat the exchange can queue a cancellation attempt. Check the outcome because cancellation can be delayed or fail.
+Continuously poll one `client.trading_heartbeats()?` stream per key. Wait for the first accepted heartbeat before quoting. If the stream fails, stop quoting and check orders and fills. Before you stop polling, cancel open orders and confirm they’re closed.
 
 ## Native order signing
 
-Enable the `native-signing` Cargo feature to sign orders with Alloy’s `Secp256k1Signer`. This builds `libsecp256k1` and requires a C toolchain. Leave the feature off to use the default Rust `k256` signer.
-
-The client and `OrderBuilder::new` take the same inputs in both builds. Reuse the client or builder so the key is converted only once. Regular and prepared orders use the selected signer. Authentication is unchanged.
+With a C toolchain installed, enable the `native-signing` Cargo feature to switch from the default Rust `k256` signer to `libsecp256k1`.
 
 ## Repeated limit orders
 
-On the same client, `create_order` and `create_and_post_order` reuse a token's minimum tick size and negative risk flag for one second. The next order after expiry refreshes both in parallel. Concurrent callers share outstanding reads. Your per-order overrides never become cached defaults. Use `client.with_order_metadata_ttl(std::time::Duration::ZERO)` to fetch fresh values on every order. Explicit calls to `get_tick_size`, `get_neg_risk` and `prepare_order_path` refresh the fields they request.
-
-To refresh active tokens before expiry, run `client.run_metadata_refresh(std::time::Duration::from_millis(200))` alongside your strategy in `tokio::select!`. The example lead time assumes the default one-second lifetime. Only tokens used by limit orders in the last cache lifetime qualify. The loop can issue up to four reads per endpoint at once. It leaves fees alone. Dropping the future stops it.
-
-While a refresh is in flight you can still use an unexpired value. After expiry the next order waits for the read. A failed refresh invalidates that field and any prepared path that used it.
-
-A tick can change before the cache expires. Connect your market stream to the same client before subscribing and keep polling it. This also works with `into_book_applier`.
+The client caches tick size and negative risk for one second by default. Reuse a prepared path to validate and sign locally so each order needs only `POST /order`.
 
 ```rust
-let mut feed = polyfill_rs::WebSocketStream::new(market_url).with_order_metadata(&client);
-feed.subscribe_market_channel(vec![token_id.to_owned()]).await?;
-```
-
-The stream invalidates affected tokens on tick changes and disconnects. The managed book applier also invalidates them on sequence gaps. With a custom feed, call `client.invalidate_order_metadata(token_id)` on changes or `client.clear_order_metadata()` after missed updates. Conflicting REST books and order rejections also invalidate cached values. The client never retries a submission automatically.
-
-For a limit order that always signs locally, call `prepare_order_path` once on an authenticated client. Each call to `create_and_post_prepared_order` then checks the price locally, signs the order and sends only `POST /order`.
-
-```rust
-use polyfill_rs::Side;
-use rust_decimal::Decimal;
-
 let path = client.prepare_order_path(token_id, None, None, None).await?;
-for price in [Decimal::new(45, 2), Decimal::new(46, 2)] {
-    client.create_and_post_prepared_order(
-        &path, Side::BUY, price, Decimal::from(10), None, None,
-    ).await?;
+for price in prices {
+    client.create_and_post_prepared_order(&path, Side::BUY, price, size, None, None).await?;
 }
 ```
 
-Prepared paths keep their inputs beyond the one-second expiry. Calling `path.invalidate()` disables paths sharing those inputs. A metadata change, failed refresh or eviction from the client's 1,024-entry cache for either field also disables affected paths. Prepare a new path before resuming. An invalidated lookup returns an error and cannot overwrite a later refresh. Orders already being signed or submitted are unaffected.
+Prepared paths outlive the one-second cache. Call `with_order_metadata(&client)` on your market stream before subscribing and prepare a new path after a tick change or disconnect.
 
 ## Market orders from a local book
 
-`create_market_order` fetches a fresh REST book. To trade from a continuously updated WebSocket book, subscribe with `with_order_metadata(&client)` and wait for a sequenced snapshot or the first numbered change after a snapshot. Prepare once per token after subscribing.
+Connect your WebSocket feed with `with_order_metadata(&client)` and wait for a sequenced book. Keep your clock synchronized because the age limit uses the exchange timestamp.
 
 ```rust
 let path = client.prepare_market_order_path(token_id).await?;
-let age = std::time::Duration::from_millis(250);
-let signed = client.create_market_order_from_book(&path, &books, &args, age).await?;
+let max_age = std::time::Duration::from_millis(250);
+let signed = client.create_market_order_from_book(&path, &books, &args, max_age).await?;
 ```
 
-Preparation reads `GET /book` once for the trading rules. Each order walks the full local depth. The age limit uses the exchange timestamp and requires a synchronized clock. Missing sequence information, crossed prices and stale data return errors. The client never falls back to a REST book. Use `create_and_post_market_order_from_book` to submit directly with the same `FOK` or `FAK` policy.
-
-Prepare again after a tick change, a gap or a disconnect. The path retains the minimum order size until you refresh or invalidate it. With a custom feed, call `invalidate_order_metadata` when trading rules change or continuity is lost.
-
-Balance-adjusted buys fetch fresh fee rates by default. To reuse market rates by condition and builder rates by code, set `client.with_fee_cache_ttl(duration)`. A fee increase within that interval can push the total above the intended budget. Call `client.clear_fee_cache()` to force a refresh.
+The client rejects stale, crossed or unsequenced books without fetching a REST snapshot. Prepare again after a tick change, sequence gap or disconnect.
 
 ## Batch orders
 
-Call `client.post_orders(vec![(bid, bid_options), (ask, ask_options)]).await?` with up to 15 signed orders and their `PostOrderOptions`. This sends one `POST /orders`. The exchange can accept the bid and reject the ask. Inspect each result's `success` and `error_msg` in input order. If the response is lost or incomplete, check your open orders and fills before submitting again.
+Submit up to 15 signed orders with `client.post_orders(orders).await?` and check each result’s `success` flag. If the response is missing or incomplete, check open orders and fills before resubmitting.
 
 ## Performance Comparison
 
