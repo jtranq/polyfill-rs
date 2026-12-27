@@ -4,7 +4,7 @@
 //! for the Polymarket CLOB, including EIP-712 signature generation.
 
 use crate::auth::{
-    sign_order_message_with_domain, sign_poly1271_order_message_with_domain, PreparedOrderDomain,
+    sign_local_order, sign_poly1271_order_message_with_domain, PreparedOrderDomain,
     SignedOrderMessage,
 };
 use crate::errors::{PolyfillError, Result};
@@ -50,28 +50,52 @@ impl Exchange {
 
     /// Prepare the EIP-712 domain. Only Exchange V2 requires `neg_risk`.
     pub fn domain(self, chain_id: u64, neg_risk: Option<bool>) -> Result<PreparedOrderDomain> {
-        let contract = self.address(chain_id, neg_risk)?;
-        Ok(match self {
-            Self::V2 => PreparedOrderDomain::new(chain_id, contract),
-            Self::V3 => PreparedOrderDomain::with_version(chain_id, contract, "3"),
-        })
+        self.cached_domain(chain_id, neg_risk).cloned()
     }
 
-    pub(crate) fn address(self, chain_id: u64, neg_risk: Option<bool>) -> Result<Address> {
-        match self {
+    // The exchange contracts are fixed. Select the domain before reading the
+    // cache so clients switching exchanges cannot share the wrong separator.
+    fn cached_domain(
+        self,
+        chain_id: u64,
+        neg_risk: Option<bool>,
+    ) -> Result<&'static PreparedOrderDomain> {
+        use std::sync::OnceLock;
+        static V2: OnceLock<PreparedOrderDomain> = OnceLock::new();
+        static NEG_RISK: OnceLock<PreparedOrderDomain> = OnceLock::new();
+        static V3: OnceLock<PreparedOrderDomain> = OnceLock::new();
+        static AMOY: OnceLock<PreparedOrderDomain> = OnceLock::new();
+
+        let (slot, contract, version) = match self {
             Self::V2 => {
                 let risk = neg_risk.ok_or_else(|| {
                     PolyfillError::validation("Cannot create order without neg_risk")
                 })?;
-                exchange_address_for(chain_id, risk)
+                let contract = exchange_address_for(chain_id, risk)?;
+                (if risk { &NEG_RISK } else { &V2 }, contract, "2")
             },
-            Self::V3 if matches!(chain_id, 137 | 80002) => Ok(alloy_primitives::address!(
-                "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
-            )),
-            Self::V3 => Err(PolyfillError::config(format!(
-                "No Exchange V3 contract for chain {chain_id}"
-            ))),
-        }
+            Self::V3 => {
+                let slot = match chain_id {
+                    137 => &V3,
+                    80002 => &AMOY,
+                    _ => {
+                        return Err(PolyfillError::config(format!(
+                            "No Exchange V3 contract for chain {chain_id}"
+                        )))
+                    },
+                };
+                (
+                    slot,
+                    alloy_primitives::address!("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"),
+                    "3",
+                )
+            },
+        };
+        Ok(slot.get_or_init(|| PreparedOrderDomain::with_version(chain_id, contract, version)))
+    }
+
+    pub(crate) fn address(self, chain_id: u64, neg_risk: Option<bool>) -> Result<Address> {
+        Ok(self.cached_domain(chain_id, neg_risk)?.contract())
     }
 }
 
@@ -128,7 +152,7 @@ enum OrderSigner {
 // Keep the wire request private until the signature is populated.
 pub(crate) struct OrderDraft<'a> {
     builder: &'a OrderBuilder,
-    domain: std::borrow::Cow<'a, PreparedOrderDomain>,
+    domain: &'static PreparedOrderDomain,
     chain_id: u64,
     message: SignedOrderMessage,
     request: SignedOrderRequest,
@@ -138,7 +162,7 @@ impl OrderDraft<'_> {
     fn sign_local(mut self) -> Result<SignedOrderRequest> {
         self.request.signature =
             self.builder
-                .sign_message(self.message, &self.domain, self.chain_id)?;
+                .sign_message(self.message, self.domain, self.chain_id)?;
         Ok(self.request)
     }
 
@@ -150,7 +174,7 @@ impl OrderDraft<'_> {
             signer,
             self.builder.signer_address,
             self.message,
-            &self.domain,
+            self.domain,
             self.chain_id,
         )
         .await?;
@@ -184,7 +208,7 @@ pub struct PreparedOrderPath {
     pub(crate) invalidated: Arc<AtomicBool>,
     pub(crate) risk_invalidated: Option<Arc<AtomicBool>>,
     round_config: RoundConfig,
-    domain: PreparedOrderDomain,
+    domain: &'static PreparedOrderDomain,
     builder_bytes: B256,
     builder_code: String,
     metadata_bytes: B256,
@@ -202,28 +226,27 @@ const TOKEN_UNIT_SCALE: Decimal = Decimal::from_parts(1_000_000, 0, 0, false, 0)
 
 /// Get contract configuration for chain
 pub fn get_contract_config(chain_id: u64, neg_risk: bool) -> Option<ContractConfig> {
-    match (chain_id, neg_risk) {
-        (137, false) => Some(ContractConfig {
-            exchange: "0xE111180000d2663C0091e4f400237545B87B996B".to_string(),
-            collateral: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB".to_string(),
-            conditional_tokens: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045".to_string(),
-        }),
-        (137, true) => Some(ContractConfig {
-            exchange: "0xe2222d279d744050d28e00520010520000310F59".to_string(),
-            collateral: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB".to_string(),
-            conditional_tokens: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045".to_string(),
-        }),
-        _ => None,
-    }
+    Some(ContractConfig {
+        exchange: exchange_address_for(chain_id, neg_risk)
+            .ok()?
+            .to_checksum(None),
+        collateral: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB".to_string(),
+        conditional_tokens: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045".to_string(),
+    })
 }
 
 fn exchange_address_for(chain_id: u64, neg_risk: bool) -> Result<Address> {
-    let contract_config = get_contract_config(chain_id, neg_risk).ok_or_else(|| {
-        PolyfillError::config("No contract found with given chain_id and neg_risk")
-    })?;
-
-    Address::from_str(&contract_config.exchange)
-        .map_err(|e| PolyfillError::config(format!("Invalid exchange address: {}", e)))
+    match (chain_id, neg_risk) {
+        (137, false) => Ok(alloy_primitives::address!(
+            "0xE111180000d2663C0091e4f400237545B87B996B"
+        )),
+        (137, true) => Ok(alloy_primitives::address!(
+            "0xe2222d279d744050d28e00520010520000310F59"
+        )),
+        _ => Err(PolyfillError::config(
+            "No contract found with given chain_id and neg_risk",
+        )),
+    }
 }
 
 fn parse_token_id(token_id: &str) -> Result<U256> {
@@ -232,6 +255,9 @@ fn parse_token_id(token_id: &str) -> Result<U256> {
 }
 
 fn parse_optional_bytes32(name: &str, value: Option<&str>) -> Result<(B256, String)> {
+    if value.is_none() {
+        return Ok((B256::ZERO, BYTES32_ZERO.to_owned()));
+    }
     let normalized = normalize_optional_bytes32(name, value)?;
     let parsed = B256::from_str(&normalized)
         .map_err(|e| PolyfillError::validation(format!("Invalid {name} bytes32 value: {e}")))?;
@@ -500,7 +526,7 @@ impl OrderBuilder {
         let token_id = token_id.into();
         let token_id_u256 = parse_token_id(&token_id)?;
         let round_config = parse_round_config(tick_size)?;
-        let domain = self.exchange.domain(chain_id, Some(neg_risk))?;
+        let domain = self.exchange.cached_domain(chain_id, Some(neg_risk))?;
         let (builder_bytes, builder_code) = parse_optional_bytes32("builder_code", builder_code)?;
         let (metadata_bytes, metadata) = parse_optional_bytes32("metadata", metadata)?;
 
@@ -691,7 +717,7 @@ impl OrderBuilder {
         order_args: &OrderArgs,
         options: &CreateOrderOptions,
     ) -> Result<SignedOrderRequest> {
-        self.limit_draft(chain_id, order_args, options)?
+        self.limit_draft(chain_id, order_args, options, None)?
             .sign_local()
     }
 
@@ -700,6 +726,7 @@ impl OrderBuilder {
         chain_id: u64,
         order_args: &OrderArgs,
         options: &CreateOrderOptions,
+        default_builder: Option<&str>,
     ) -> Result<OrderDraft<'_>> {
         let tick_size = options
             .tick_size
@@ -722,7 +749,7 @@ impl OrderBuilder {
             maker_amount,
             taker_amount,
             order_args.expiration.unwrap_or(0),
-            order_args.builder_code.as_deref(),
+            order_args.builder_code.as_deref().or(default_builder),
             order_args.metadata.as_deref(),
         )
     }
@@ -767,10 +794,10 @@ impl OrderBuilder {
             builder: builder_bytes,
         };
 
-        let domain = self.exchange.domain(chain_id, neg_risk)?;
+        let domain = self.exchange.cached_domain(chain_id, neg_risk)?;
         Ok(OrderDraft {
             builder: self,
-            domain: std::borrow::Cow::Owned(domain),
+            domain,
             chain_id,
             message: order,
             request: SignedOrderRequest {
@@ -816,7 +843,7 @@ impl OrderBuilder {
                 self.funder,
                 chain_id,
             ),
-            _ => sign_order_message_with_domain(signer.as_ref(), order, domain),
+            _ => sign_local_order(signer.as_ref(), order, domain),
         }
     }
 
@@ -1056,7 +1083,7 @@ impl PreparedOrderPath {
 
         Ok(OrderDraft {
             builder: &self.builder,
-            domain: std::borrow::Cow::Borrowed(&self.domain),
+            domain: self.domain,
             chain_id: self.chain_id,
             message: order,
             request: SignedOrderRequest {
@@ -1145,7 +1172,7 @@ mod tests {
                 builder: B256::ZERO,
             };
             assert_eq!(
-                builder.sign_message(order, &path.domain, chain).unwrap(),
+                builder.sign_message(order, path.domain, chain).unwrap(),
                 expected
             );
         }
@@ -1369,7 +1396,7 @@ mod tests {
                     SigType::Poly1271 => sign_poly1271_order_message_with_domain(
                         &portable, message, &domain, wallet, 137,
                     ),
-                    _ => sign_order_message_with_domain(&portable, message, &domain),
+                    _ => crate::auth::sign_order_message_with_domain(&portable, message, &domain),
                 }
                 .unwrap();
                 assert_eq!(signed.signature, expected, "{kind:?}");
