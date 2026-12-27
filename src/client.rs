@@ -10,6 +10,7 @@ mod direct;
 pub use direct::OrderConnection;
 pub mod gamma;
 mod local_book;
+mod market_pages;
 use crate::types::{MarketAmountUnit, MarketOrderInput};
 use local_book::MarketInputs;
 pub use local_book::PreparedMarketOrderPath;
@@ -140,6 +141,7 @@ pub struct ClobClient {
     market_fees: Arc<Cache<Option<crate::types::ClobFeeDetails>>>,
     builder_fees: Arc<Cache<u32>>,
     fee_cache_ttl: Duration,
+    market_page: market_pages::PageCache,
     #[allow(dead_code)]
     connection_manager: Option<std::sync::Arc<crate::connection_manager::ConnectionManager>>,
 }
@@ -310,6 +312,7 @@ impl ClobClient {
             market_fees: Arc::default(),
             builder_fees: Arc::default(),
             fee_cache_ttl: Duration::ZERO,
+            market_page: Default::default(),
             connection_manager,
         }
     }
@@ -2549,19 +2552,13 @@ impl ClobClient {
             .query(&[("next_cursor", next_cursor.unwrap_or("MA=="))])
     }
 
-    /// Get simplified markets with pagination
+    /// Fetch a page of simplified markets. Repeated reads still contact the server.
+    /// A matching HTTP 304 lets us reuse the last public page.
     pub async fn get_simplified_markets(
         &self,
         next_cursor: Option<&str>,
     ) -> Result<crate::types::SimplifiedMarketsResponse> {
-        let response = self
-            .simplified_markets_request(next_cursor)
-            .send()
-            .await
-            .map_err(|e| PolyfillError::network(format!("Request failed: {}", e), e))?;
-        let response = Self::ensure_success(response).await?;
-
-        Self::parse_json_response(response).await
+        self.market_page.fetch(self, next_cursor).await
     }
 
     /// Get single market by condition ID
@@ -2619,6 +2616,7 @@ mod tests {
     mod exchange;
     mod external;
     mod local_book;
+    mod market_pages;
     mod restrictions;
     use super::{ClobClient, OrderArgs as ClientOrderArgs};
     use crate::types::{
