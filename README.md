@@ -146,11 +146,11 @@ Real-world Polymarket API latency broken down by request phase:
 | Operation | Metric | polyfill-rs | rs-clob-client-v2 | polymarket-rs-client | Official Python Client |
 |-----------|--------|-------------|-------------------|----------------------|------------------------|
 | **Fetch Markets (legacy)** | mean ± sd | **321.6 ms ± 92.9 ms** | - | 409.3 ms ± 137.6 ms | 1.366 s ± 0.048 s |
-| **Cold Start** | single run | 774.2 ms | **376.8 ms** | - | - |
-| **Warm Connection** | single run | 75.6 ms | **62.9 ms** | - | - |
-| **Steady Typed Total** | p50 / p95 / p99 | **73.2 / 146.2 / 194.8 ms** | 80.0 / 175.9 / 409.5 ms | - | - |
-| **Network-Only Byte Fetch** | p50 / p95 / p99 | 80.9 / 168.3 / 176.6 ms | **75.2 / 145.6 / 169.7 ms** | - | - |
-| **CPU Parse Only** | p50 / p95 / p99 | **0.7 / 0.7 / 0.8 ms** | 2.4 / 2.9 / 3.3 ms | - | - |
+| **Cold Start** | p50 | 1341.0 ms | **1301.6 ms** | - | - |
+| **Warm Connection** | p50 | **109.5 ms** | 507.7 ms | - | - |
+| **Steady Typed Total** | p50 / p95 / p99 | **99.0 / 1105.6 / 1457.3 ms** | 542.7 / 1456.7 / 1772.6 ms | - | - |
+| **Network-Only Byte Fetch** | p50 / p95 / p99 | **191.8 / 889.6 / 1112.5 ms** | 227.6 / 940.5 / 1135.1 ms | - | - |
+| **CPU Parse Only** | p50 / p95 / p99 | **0.6 / 0.7 / 0.9 ms** | 2.2 / 2.5 / 2.6 ms | - | - |
 
 
 **Performance vs polymarket-rs-client:**
@@ -160,12 +160,12 @@ Real-world Polymarket API latency broken down by request phase:
 
 **Benchmark methodology**
 
-We ran the comparison against `rs-clob-client-v2` version `0.10.0` on an Apple M5 on December 25, 2026. Both clients requested `https://clob.polymarket.com/simplified-markets?next_cursor=MA==` and returned 1,000 markets. After five warmups per client we alternated which client went first for 40 pairs of typed requests with a 100 ms delay between requests. With 40 samples, p99 is the slowest request.
+We compared polyfill-rs with `rs-clob-client-v2` version `0.10.0` on an Apple M5 on December 27, 2026. Both clients requested `https://clob.polymarket.com/simplified-markets?next_cursor=MA==`. Across 10 fresh client pairs we timed construction plus the first request (cold) and the second request (warm). After five warmups per client we timed 100 pairs of typed requests with a 100 ms delay between requests. We alternated which client went first. Polyfill-rs reused the last page when the server confirmed it was unchanged. Network latency varied widely during this run.
 
-The network-only row compares the polyfill-rs HTTP client with `reqwest` using the SDK’s default headers. Both fetched the response body 40 times without parsing it. The CPU row compares the polyfill-rs parser with the SDK’s two-step JSON decoding over 300 parses of the same 495,662-byte response. Deserializing directly into the SDK type took 1.1 / 1.2 / 1.3 ms at p50 / p95 / p99. The [legacy Fetch Markets comparison](https://github.com/floor-licker/polyfill-rs/blob/a63a170/examples/side_by_side_benchmark.rs) used different clients.
+The network-only row compares 100 full downloads per client without parsing. It uses the polyfill-rs HTTP client and `reqwest` with the SDK’s default headers. The CPU row compares the polyfill-rs parser with the SDK’s two-step decoder over 300 parses of the same 495,662-byte response. Deserializing directly into the SDK type took 1.0 / 1.1 / 1.1 ms at p50 / p95 / p99. The [legacy Fetch Markets comparison](https://github.com/floor-licker/polyfill-rs/blob/a63a170/examples/side_by_side_benchmark.rs) used different clients.
 
 ```sh
-POLYMARKET_BENCH_ITERATIONS=40 POLYMARKET_BENCH_WARMUPS=5 POLYMARKET_BENCH_PARSE_ITERATIONS=300 \
+POLYMARKET_BENCH_ITERATIONS=100 POLYMARKET_BENCH_WARMUPS=5 POLYMARKET_BENCH_PARSE_ITERATIONS=300 \
   cargo run --release --locked --example official_client_side_by_side_benchmark --features official-client-benchmark
 ```
 
