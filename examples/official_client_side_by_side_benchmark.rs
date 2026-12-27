@@ -327,8 +327,8 @@ fn polyfill_headers() -> reqwest::header::HeaderMap {
 fn polyfill_tuned_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
-        .http2_adaptive_window(true)
         .http2_initial_stream_window_size(512 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         .tcp_nodelay(true)
         .pool_max_idle_per_host(10)
         .pool_idle_timeout(Duration::from_secs(90))
