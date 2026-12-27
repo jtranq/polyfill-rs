@@ -157,3 +157,17 @@ async fn live_gamma_discovery() -> Result<(), Box<dyn std::error::Error>> {
     assert!(!gamma.teams(None, 3, 0).await?.is_empty());
     Ok(())
 }
+
+#[cfg(feature = "direct-orders")]
+#[tokio::test]
+#[ignore = "reads the public CLOB clock over a dedicated TLS connection"]
+async fn dedicated_connection_reads_server_time_twice() -> Result<(), Box<dyn std::error::Error>> {
+    let client = ClobClient::new(polyfill_rs::DEFAULT_BASE_URL);
+    let mut socket = client
+        .open_order_connection(std::time::Duration::from_secs(10))
+        .await?;
+    for _ in 0..2 {
+        assert!(socket.ping().await? > 1_600_000_000);
+    }
+    Ok(())
+}
